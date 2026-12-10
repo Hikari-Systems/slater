@@ -6,6 +6,7 @@
 //! re-exports this module's items so sibling modules can call them by name.
 
 use super::*;
+use tracing::Instrument as _;
 
 pub async fn serve(cfg: AppConfig) -> Result<()> {
     let listener = TcpListener::bind((cfg.server.bind.as_str(), cfg.server.port))
@@ -398,99 +399,141 @@ pub async fn serve_with_listener(cfg: AppConfig, listener: TcpListener) -> Resul
     // job now (Linux global allocator with background purge threads — see main.rs),
     // so there is no manual idle-trim task to spawn here.
 
-    // Warm the block/vector cache by running the configured query and discarding
-    // its results, before we accept any connection — so the first real client
-    // query of that shape is served from a warm cache.
-    warm_cache(&cfg.cache_warming_query, &ctx).await;
+    // Warm the block/vector (and S3 disk) caches by running the configured query and
+    // discarding its results. By default it runs before the first accept, so no client
+    // sees a cold cache; `cacheWarmingDefer` accepts at once and warms alongside, so a
+    // slow warm-up never holds back readiness.
+    if cfg.cache_warming_defer {
+        let (query, user, ctx) = (
+            cfg.cache_warming_query.clone(),
+            cfg.cache_warming_user.clone(),
+            ctx.clone(),
+        );
+        tokio::spawn(async move { warm_cache(&query, &user, &ctx).await });
+    } else {
+        warm_cache(&cfg.cache_warming_query, &cfg.cache_warming_user, &ctx).await;
+    }
 
     accept_loop(listener, ctx, tls, conn_limit, shutdown_rx).await
 }
 
-/// Run the configured cache-warming query against every served graph and throw
-/// the rows away — the read pulls the blocks it touches into the caches so the
-/// first matching client query is warm. No-op when `cacheWarmingQuery` is empty.
+/// Run the configured cache-warming query and throw the rows away — the read pulls
+/// the blocks it touches into the caches (and the S3 disk tier) so the first
+/// matching client query is warm. No-op when `cacheWarmingQuery` is empty.
 ///
-/// A parse error is logged and warming skipped — a fat-fingered warming query is
-/// never a reason to take the server down, warming is a pure optimisation. A
-/// per-graph execution error is likewise logged and skipped: the same string is
-/// run against every graph and need not be valid against each one's schema. The
-/// query is bounded by the same `query.*` limits and timeout a real client query
-/// gets, so warming can never run unbounded.
-pub(crate) async fn warm_cache(warming_query: &str, ctx: &Arc<ConnCtx>) {
+/// It runs through the **same read path as a client `RUN`**: parsed off the reactor
+/// under the parse-concurrency cap by the read-only parser (a write clause is
+/// rejected, never executed), checked against the principal's `read` grant, then
+/// executed by [`run_query`] over the graph's read overlay — so the per-query and
+/// server-wide budgets, the timeout, the result cache, the `query executed` line and
+/// the telemetry all apply exactly as they would to a user.
+///
+/// `user` names the ACL principal. When set, only graphs it can read are warmed, and
+/// warming is refused outright if it is unknown or holds a `write` grant on any served
+/// graph: the warm-up runs as a read-only user or not at all. Empty warms every served
+/// graph.
+///
+/// Nothing here can take the server down: a bad query, a refused principal or a
+/// per-graph failure is logged and skipped — warming is a pure optimisation, and the
+/// same string need not be valid against every graph's schema.
+pub(crate) async fn warm_cache(warming_query: &str, user: &str, ctx: &Arc<ConnCtx>) {
     let query = warming_query.trim();
     if query.is_empty() {
         return;
     }
-    let ast = match parser::parse(query) {
-        Ok(ast) => Arc::new(ast),
-        Err(e) => {
-            // Don't abort boot for a bad warming query — log it and serve cold.
-            error!(error = %e, "cache-warming query failed to parse; skipping warm-up");
+    let user = user.trim();
+    let started = Instant::now();
+
+    let graphs = match warming_graphs(ctx, user) {
+        Ok(graphs) => graphs,
+        Err(reason) => {
+            error!(user, reason, "cache warming refused; serving cold");
             return;
         }
     };
 
-    let generations = ctx.graphs.current_generations();
-    let cache = ctx.cache.clone();
-    let vector_cache = ctx.vector_cache.clone();
-    let beam_width = ctx.beam_width;
-    let temp_beam_width = ctx.temp_beam_width;
-    let fulltext_max_hits = ctx.fulltext_max_hits;
-    let max_rows = ctx.max_rows;
-    let max_intermediate = ctx.max_intermediate;
-    let max_scan = ctx.max_scan;
-    let intermediate_budget = ctx.intermediate_budget.clone();
-    let max_shortest_path_explore = ctx.max_shortest_path_explore;
-    let adj_stream_threshold = ctx.adj_stream_threshold;
-    let adj_stream_chunk = ctx.adj_stream_chunk;
-    let fanout_pool = ctx.fanout_pool.clone();
-    let timeout_ms = ctx.timeout_ms;
-
-    // Execution is blocking and CPU-bound — keep it off the async runtime.
-    let started = Instant::now();
-    let _ = tokio::task::spawn_blocking(move || {
-        for gen in generations {
-            let g_start = Instant::now();
-            let mut engine = Engine::new(gen.as_ref(), cache.as_ref())
-                .with_vector_cache(vector_cache.as_ref(), beam_width)
-                .with_temp_beam_width(temp_beam_width)
-                .with_fulltext_max_hits(fulltext_max_hits)
-                .with_max_rows(max_rows)
-                .with_max_intermediate(max_intermediate)
-                .with_max_scan(max_scan)
-                .with_global_budget(intermediate_budget.as_ref())
-                .with_max_shortest_path_explore(max_shortest_path_explore)
-                .with_adj_stream(adj_stream_threshold, adj_stream_chunk)
-                .with_fanout_pool(fanout_pool.clone());
-            if timeout_ms > 0 {
-                engine = engine.with_deadline(Instant::now() + Duration::from_millis(timeout_ms));
-            }
-            match engine.run(&ast) {
-                Ok(result) => {
-                    info!(
-                        graph = gen.graph(),
-                        rows = result.rows.len(),
-                        ms = g_start.elapsed().as_millis() as u64,
-                        "cache-warming query completed"
-                    );
-                    // Results discarded — the side effect (warm cache) is the point.
-                    drop(result);
-                }
-                Err(e) => {
-                    warn!(
-                        graph = gen.graph(),
-                        error = %e,
-                        "cache-warming query failed for graph; skipping it"
-                    );
-                }
-            }
+    let ast = match parse_off_reactor(ctx, query.to_string(), parser::parse).await {
+        Ok((_, Ok(ast))) => ast,
+        Ok((_, Err(e))) => {
+            // Includes a write clause: the read-only parser rejects it, so it never runs.
+            error!(error = %e, "cache-warming query is not a valid read query; skipping warm-up");
+            return;
         }
-    })
-    .await;
+        Err(f) => {
+            error!(error = %f.message, "cache-warming query could not be parsed; skipping warm-up");
+            return;
+        }
+    };
+
+    for graph in graphs {
+        let Some(gen) = ctx.graphs.get(&graph) else {
+            continue;
+        };
+        let overlay = match ctx.graphs.writer(&graph) {
+            Some(w) => delta_for_read(&w, &gen),
+            None => ReadOverlay::empty(),
+        };
+        let span = tracing::info_span!("slater.warm", graph = %graph, user);
+        let g_start = Instant::now();
+        let outcome = run_query(
+            ctx,
+            gen,
+            query,
+            ast.clone(),
+            HashMap::new(),
+            handshake::SUPPORTED[0],
+            overlay,
+        )
+        .instrument(span)
+        .await;
+        match outcome {
+            Ok((_, rows)) => info!(
+                graph = %graph,
+                rows = rows.len(),
+                ms = g_start.elapsed().as_millis() as u64,
+                "cache-warming query completed"
+            ),
+            Err(f) => warn!(
+                graph = %graph,
+                error = %f.message,
+                "cache-warming query failed for graph; skipping it"
+            ),
+        }
+    }
     info!(
         ms = started.elapsed().as_millis() as u64,
         "cache warm-up finished"
     );
+}
+
+/// The graphs a warm-up may touch, in a stable order, or why it may not run at all.
+///
+/// With no principal every served graph is warmed. With one, the warm-up is held to
+/// what a read-only client logged in as that user could read: an unknown user, or one
+/// holding `write` on any served graph, refuses the whole warm-up rather than warming
+/// with more authority than a reader has.
+fn warming_graphs(ctx: &ConnCtx, user: &str) -> std::result::Result<Vec<String>, &'static str> {
+    let mut served: Vec<String> = ctx
+        .graphs
+        .current_generations()
+        .iter()
+        .map(|g| g.graph().to_string())
+        .collect();
+    served.sort();
+    if user.is_empty() {
+        return Ok(served);
+    }
+    let acl = ctx.acl.snapshot();
+    if !acl.has_user(user) {
+        return Err("cacheWarmingUser is not in the ACL");
+    }
+    if served.iter().any(|g| acl.can_write(user, g)) {
+        return Err("cacheWarmingUser holds a write grant; warming runs only as a read-only user");
+    }
+    Ok(served
+        .into_iter()
+        .filter(|g| acl.can_read(user, g))
+        .collect())
 }
 
 /// The connection accept loop: reserve a global slot, accept, apply the per-source

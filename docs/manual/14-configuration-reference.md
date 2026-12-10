@@ -16,7 +16,9 @@ the layering); it takes no CLI flags.
 | `generationPollMs` | `generationPollMs` | `5000` | How often the guard polls each graph's `current` pointer. |
 | `reloadStrategy` | `reloadStrategy` | `exit` | On a new generation: `exit` (restart) or `swap` (atomic in-place). |
 | `defaultGraph` | `defaultGraph` | (empty) | Display metadata only; never auto-selects a graph. |
-| `cacheWarmingQuery` | `cacheWarmingQuery` | (empty) | A query run once at boot to warm the cache. |
+| `cacheWarmingQuery` | `cacheWarmingQuery` | (empty) | A read-only query run once at boot against each served graph to warm the cache. |
+| `cacheWarmingDefer` | `cacheWarmingDefer` | `false` | Run the warming query in the background after the listener opens, instead of before. |
+| `cacheWarmingUser` | `cacheWarmingUser` | (empty) | ACL user the warming query runs as; only graphs it can read are warmed. Refused if unknown or holding a write grant. |
 | `vectorIndexPins` | — | `[]` | Array of `{label, property}` vector indexes to pin resident. |
 
 ## `server.*`

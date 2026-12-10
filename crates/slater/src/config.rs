@@ -170,10 +170,28 @@ pub struct AppConfig {
     /// disables warming. A parse error is logged and warming is skipped (a bad
     /// warming query must never take the server down); a per-graph execution error
     /// is likewise logged and that graph skipped, since the query need not be valid
-    /// against every graph's schema. The configured `query.*` limits and
-    /// `query.timeoutMs` apply, so a warming run is bounded exactly like a real query.
+    /// against every graph's schema.
+    ///
+    /// The query runs through the same read path as a client `RUN`: the read-only
+    /// parser (a write clause is rejected, never executed), the parse-concurrency cap,
+    /// the `query.*` limits and `query.timeoutMs`, the server-wide intermediate
+    /// budget, the result cache and the per-query `query executed` log line.
     #[serde(default)]
     pub cache_warming_query: String,
+    /// Defer the warming query until after the listener opens. `false` (default) runs
+    /// it before the listener accepts its first connection, so no client ever sees a
+    /// cold cache; `true` starts accepting at once and warms concurrently on a
+    /// background task, so a slow warm-up never delays readiness (clients arriving
+    /// during it may still read cold).
+    #[serde(default = "default_false", deserialize_with = "de::bool")]
+    pub cache_warming_defer: bool,
+    /// ACL user whose permissions the warming query runs under. When set, only the
+    /// graphs that user can `read` are warmed, and warming is refused outright (logged,
+    /// nothing executed) if the user is unknown or holds a `write` grant on any served
+    /// graph — the warm-up runs as a read-only principal or not at all. Empty (default)
+    /// warms every served graph.
+    #[serde(default)]
+    pub cache_warming_user: String,
     /// Enable load-test diagnostics: maintain extra per-connection / per-query
     /// counters and a latency histogram, and answer `CALL slater.diagnostics()`
     /// with live RSS/CPU/cgroup, connection-cap headroom, and failure tallies.
@@ -1380,6 +1398,23 @@ mod tests {
             serde_json::json!({ "degreeColumn": "sometimes" })
         )
         .is_err());
+    }
+
+    #[test]
+    fn cache_warming_defer_defaults_to_false() {
+        let base = |extra: serde_json::Value| -> AppConfig {
+            let mut v = serde_json::json!({ "server": {} });
+            if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let cfg = base(serde_json::json!({}));
+        assert!(!cfg.cache_warming_defer);
+        assert!(cfg.cache_warming_user.is_empty());
+        assert!(base(serde_json::json!({ "cacheWarmingDefer": true })).cache_warming_defer);
+        // Env overrides arrive as strings.
+        assert!(base(serde_json::json!({ "cacheWarmingDefer": "true" })).cache_warming_defer);
     }
 
     #[test]

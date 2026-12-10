@@ -75,7 +75,7 @@ async fn warm_cache_pulls_blocks_into_a_cold_cache() {
     let (root, ctx) = build_ctx("warm_cache_warms");
     // A fresh block cache holds nothing until something reads.
     assert_eq!(ctx.cache.bytes(), 0, "cache should start cold");
-    warm_cache("MATCH (n:Person) RETURN n.name", &ctx).await;
+    warm_cache("MATCH (n:Person) RETURN n.name", "", &ctx).await;
     assert!(
         ctx.cache.bytes() > 0,
         "warming query should have faulted blocks into the cache"
@@ -87,8 +87,8 @@ async fn warm_cache_pulls_blocks_into_a_cold_cache() {
 async fn warm_cache_is_a_noop_when_unset() {
     let (root, ctx) = build_ctx("warm_cache_noop");
     // Empty and whitespace-only both mean "disabled" — neither touches the cache.
-    warm_cache("", &ctx).await;
-    warm_cache("   \n  ", &ctx).await;
+    warm_cache("", "", &ctx).await;
+    warm_cache("   \n  ", "reporting", &ctx).await;
     assert_eq!(
         ctx.cache.bytes(),
         0,
@@ -101,11 +101,97 @@ async fn warm_cache_is_a_noop_when_unset() {
 async fn warm_cache_survives_a_bad_query() {
     let (root, ctx) = build_ctx("warm_cache_bad");
     // A parse error must not panic or abort — it logs and leaves the cache cold.
-    warm_cache("THIS IS NOT CYPHER", &ctx).await;
+    warm_cache("THIS IS NOT CYPHER", "", &ctx).await;
     assert_eq!(ctx.cache.bytes(), 0, "a bad warming query warms nothing");
     // A syntactically valid query against a label that does not exist executes
     // (and warms whatever it scans) without taking the server down.
-    warm_cache("MATCH (n:NoSuchLabel) RETURN n", &ctx).await;
+    warm_cache("MATCH (n:NoSuchLabel) RETURN n", "", &ctx).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn warm_cache_never_executes_a_write() {
+    // Even with the writable layer on, the warm-up uses the read-only parser: a write
+    // clause is rejected before execution, so nothing is read, let alone written.
+    let (root, ctx) = build_ctx_limited(
+        "warm_cache_write",
+        TestLimits {
+            writable: true,
+            ..Default::default()
+        },
+    );
+    for q in [
+        "MERGE (n:Person {name: 'Warmed'}) SET n.age = 1",
+        "MATCH (n:Person {name: 'Alice'}) SET n.age = 99",
+        "MATCH (n:Person) DETACH DELETE n",
+        "CREATE (n:Person {name: 'Warmed'})",
+        "CALL slater.consolidate()",
+    ] {
+        warm_cache(q, "", &ctx).await;
+        assert_eq!(ctx.cache.bytes(), 0, "write warming query executed: {q}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn warm_cache_runs_as_a_read_only_user() {
+    // The fixture user `reporting` holds only `read` on `people`: warming as it works.
+    let (root, ctx) = build_ctx("warm_cache_reader");
+    warm_cache("MATCH (n:Person) RETURN n.name", "reporting", &ctx).await;
+    assert!(
+        ctx.cache.bytes() > 0,
+        "a read-only principal should warm its graphs"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn warm_cache_skips_graphs_the_user_cannot_read() {
+    let (root, ctx) = build_ctx_limited(
+        "warm_cache_no_grant",
+        TestLimits {
+            acl_json: Some(serde_json::json!({
+                "users": { "elsewhere": {
+                    "passwordArgon2id": hash_password("pw").unwrap(),
+                    "grants": { "not_served": ["read"] }
+                } }
+            })),
+            ..Default::default()
+        },
+    );
+    warm_cache("MATCH (n:Person) RETURN n.name", "elsewhere", &ctx).await;
+    assert_eq!(
+        ctx.cache.bytes(),
+        0,
+        "a graph without a read grant must not be warmed"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn warm_cache_refuses_a_user_with_write_or_unknown() {
+    let (root, ctx) = build_ctx_limited(
+        "warm_cache_writer",
+        TestLimits {
+            acl_json: Some(serde_json::json!({
+                "users": { "writer": {
+                    "passwordArgon2id": hash_password("pw").unwrap(),
+                    "grants": { "people": ["read", "write"] }
+                } }
+            })),
+            ..Default::default()
+        },
+    );
+    // A principal with write authority is refused outright, not narrowed.
+    warm_cache("MATCH (n:Person) RETURN n.name", "writer", &ctx).await;
+    assert_eq!(
+        ctx.cache.bytes(),
+        0,
+        "a write-granted principal must not warm"
+    );
+    // So is one the ACL does not know.
+    warm_cache("MATCH (n:Person) RETURN n.name", "nobody", &ctx).await;
+    assert_eq!(ctx.cache.bytes(), 0, "an unknown principal must not warm");
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -152,6 +152,11 @@ impl Acl {
             .unwrap_or_else(|| dummy_hash().as_str())
     }
 
+    /// Is `user` an account in this ACL?
+    pub fn has_user(&self, user: &str) -> bool {
+        self.users.contains_key(user)
+    }
+
     /// Does `user` hold a `read` grant on `graph`?
     pub fn can_read(&self, user: &str, graph: &str) -> bool {
         self.has_grant(user, graph, "read")

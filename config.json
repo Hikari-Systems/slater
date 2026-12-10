@@ -59,5 +59,7 @@
   "generationPollMs": 5000,
   "reloadStrategy": "exit",
   "cacheWarmingQuery": "",
+  "cacheWarmingDefer": false,
+  "cacheWarmingUser": "",
   "loadTestDiagnostics": false
 }

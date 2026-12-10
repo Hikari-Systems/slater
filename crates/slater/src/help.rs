@@ -101,6 +101,8 @@ CONFIGURATION:
         generationPollMs            | generationPollMs             | 5000
         reloadStrategy              | reloadStrategy               | exit
         cacheWarmingQuery           | cacheWarmingQuery            | (empty)
+        cacheWarmingDefer           | cacheWarmingDefer            | false
+        cacheWarmingUser            | cacheWarmingUser             | (empty)
         loadTestDiagnostics         | loadTestDiagnostics          | false
         log.level                   | log__level                   | info
 
@@ -128,5 +130,7 @@ mod tests {
         assert!(HELP.contains("cache__blockCacheBytes"));
         // The feature that prompted documenting all this.
         assert!(HELP.contains("cacheWarmingQuery"));
+        assert!(HELP.contains("cacheWarmingDefer"));
+        assert!(HELP.contains("cacheWarmingUser"));
     }
 }

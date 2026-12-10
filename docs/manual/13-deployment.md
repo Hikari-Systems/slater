@@ -101,8 +101,12 @@ Because the `current` pointer is always written *last*, after a generation is
 fully published, a crash mid-publish never exposes a half-written image. See
 [12 Storage](12-storage.md).
 
-An optional `cacheWarmingQuery` runs once at boot, before the listener opens, to
-pull hot blocks into cache.
+An optional `cacheWarmingQuery` runs once at boot to pull hot blocks into the
+in-memory and local disk caches. It runs through the same read-only path as a
+client query (a write clause is rejected, never executed). By default it runs
+before the listener opens; set `cacheWarmingDefer: true` to open the listener at
+once and warm in the background. Set `cacheWarmingUser` to run it as a read-only
+ACL user, so only the graphs that user can read are warmed.
 
 ## Health checks
 
