@@ -616,7 +616,7 @@ fn collect_sample(inner: &Inner, prev: &mut Option<(Instant, f64, IoCounters)>) 
         progress_unit: BuildMemo::get_str(&inner.memo.progress_unit),
         progress_done: done,
         progress_total: total,
-        progress_pct: (total > 0).then(|| done as f64 / total as f64 * 100.0),
+        progress_pct: (total > 0).then_some(done as f64 / total as f64 * 100.0),
         active_workers: inner.memo.active_workers.load(Ordering::Relaxed),
         rss_bytes: rss,
         budget_reserved_bytes: graph_format::membudget::global_reserved_bytes(),
