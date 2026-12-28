@@ -69,3 +69,18 @@ tag. Run it locally before tagging:
 ```sh
 cargo test --workspace --locked
 ```
+
+## Dependency policy
+
+`deny.toml` sets which licences and sources a dependency may come from, and fails on
+known advisories and yanked crates. Run it after any change to `Cargo.lock`:
+
+```sh
+cargo install cargo-deny --locked   # once
+cargo deny check
+```
+
+CI checks licences, bans and sources on every push. Advisories run daily
+(`.github/workflows/advisories.yml`) and gate releases, but do not run on pushes: a
+newly published advisory should block a release, not an unrelated commit. If one cannot
+be fixed yet, add it to `ignore` in `deny.toml` with the reason.

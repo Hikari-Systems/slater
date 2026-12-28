@@ -82,6 +82,33 @@ jobs:
       - name: ring is the only rustls crypto provider
         run: .github/scripts/check_single_tls_provider.sh
 
+  # ── Dependency policy (deny.toml): licences, bans and sources ───────────────
+  # Not advisories: those go red against an unchanged tree whenever one is
+  # published, so they run in advisories.yml (daily) and release.yml (the gate).
+  deny:
+    runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')['linux-any-light'] || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # One Rust home per runner; see the note at the top of this file.
+      - name: Per-runner Rust home
+        run: |
+          echo "RUSTUP_HOME=$HOME/.rustup-$RUNNER_NAME" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=$HOME/.cargo-$RUNNER_NAME" >> "$GITHUB_ENV"
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+
+      - name: Licences, bans, sources
+        run: cargo deny --locked check licenses bans sources
+
   # ── Clippy: mirror the local pre-commit hook (.githooks/pre-commit) ────────
   clippy:
     runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')['linux-any-heavy'] || 'ubuntu-latest' }}
