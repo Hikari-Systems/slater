@@ -60,11 +60,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 
 use super::{ObjectStore, RandomReadAt};
+use crate::iostats;
 
 /// Cache-file magic (`S`later `D`isk `C`ache, format v1).
 const MAGIC: &[u8; 4] = b"SDC1";
@@ -100,6 +102,31 @@ const WRITE_QUEUE_DEPTH: usize = 1024;
 /// term worth modelling.
 pub fn write_behind_budget(block_cache_bytes: u64, disk_cache_bytes: u64) -> u64 {
     (block_cache_bytes / 8).min(disk_cache_bytes)
+}
+
+/// Shortest gap between two warnings about failing cache writes. A cold scan queues
+/// hundreds of writes a second, and all of them fail for the same reason.
+const WRITE_WARN_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Process-wide outcome of the write-behind queue.
+#[derive(Default)]
+struct WriteCounters {
+    written: AtomicU64,
+    failed: AtomicU64,
+    dropped: AtomicU64,
+}
+
+/// A snapshot of the cache's state, for metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskCacheStats {
+    /// Bytes of cache files on disk, and the configured limit.
+    pub bytes: u64,
+    pub budget_bytes: u64,
+    /// Blocks written, blocks that could not be written, and blocks dropped because the
+    /// write-behind queue was full.
+    pub written: u64,
+    pub failed: u64,
+    pub dropped: u64,
 }
 
 /// A block payload queued for the writer, charged against the queue's byte budget
@@ -218,6 +245,8 @@ pub struct DiskCache {
     /// are admitted against. See [`DiskCache::put_async`].
     queued_bytes: Arc<AtomicU64>,
     queue_budget_bytes: u64,
+    budget_bytes: u64,
+    writes: Arc<WriteCounters>,
 }
 
 impl DiskCache {
@@ -239,6 +268,10 @@ impl DiskCache {
     /// evictable. They cannot be left unindexed — nothing else would ever reclaim
     /// them, since a new generation mints new file names (see [`cache_name`]) and
     /// the writer only unlinks names the index gave it.
+    ///
+    /// A directory this process cannot write to is **not** an error: every read still
+    /// works, from the object store. It is logged as a warning, because nothing else
+    /// shows it except a cache that never fills.
     pub fn open(
         dir: impl AsRef<Path>,
         budget_bytes: u64,
@@ -247,17 +280,27 @@ impl DiskCache {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)
             .with_context(|| format!("create disk-cache dir {}", dir.display()))?;
+        if let Err(error) = probe_writable(&dir) {
+            tracing::warn!(
+                dir = %dir.display(),
+                %error,
+                "the disk cache directory is not writable: nothing will be cached on disk, and \
+                 every read that misses memory will go to the object store"
+            );
+        }
         // Seed the index *before* spawning the writer, so adoption cannot race a
         // Write/Delete (the channel does not exist yet).
         let index = Arc::new(Mutex::new(adopt_existing(&dir, budget_bytes)));
         let queued_bytes = Arc::new(AtomicU64::new(0));
+        let writes = Arc::new(WriteCounters::default());
         let (writer_tx, writer_rx) = sync_channel::<Req>(WRITE_QUEUE_DEPTH);
         let writer = {
             let dir = dir.clone();
             let index = index.clone();
+            let writes = writes.clone();
             std::thread::Builder::new()
                 .name("slater-diskcache-writer".into())
-                .spawn(move || writer_loop(dir, budget_bytes, index, writer_rx))
+                .spawn(move || writer_loop(dir, budget_bytes, index, writes, writer_rx))
                 .context("spawn disk-cache writer thread")?
         };
         Ok(Arc::new(Self {
@@ -267,7 +310,20 @@ impl DiskCache {
             writer: Mutex::new(Some(writer)),
             queued_bytes,
             queue_budget_bytes,
+            budget_bytes,
+            writes,
         }))
+    }
+
+    /// The cache's size and write outcomes since it was opened.
+    pub fn stats(&self) -> DiskCacheStats {
+        DiskCacheStats {
+            bytes: self.index.lock().unwrap().total_bytes,
+            budget_bytes: self.budget_bytes,
+            written: self.writes.written.load(Ordering::Relaxed),
+            failed: self.writes.failed.load(Ordering::Relaxed),
+            dropped: self.writes.dropped.load(Ordering::Relaxed),
+        }
     }
 
     /// Look up `(key, offset, len)`. On a hit, bumps recency, reads + verifies the
@@ -329,6 +385,7 @@ impl DiskCache {
             })
             .is_err()
         {
+            self.writes.dropped.fetch_add(1, Ordering::Relaxed);
             return; // Shed: over budget. The cache is advisory; a miss refetches.
         }
         // The charge is now live and owned by the payload — every path out of
@@ -339,12 +396,15 @@ impl DiskCache {
             queued_bytes: self.queued_bytes.clone(),
         };
         let name = cache_name(key, offset, len);
-        let _ = self.writer_tx.try_send(Req::Write {
+        let sent = self.writer_tx.try_send(Req::Write {
             name,
             key: key.to_string(),
             offset,
             payload,
         });
+        if sent.is_err() {
+            self.writes.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Bytes of block payload currently queued for the writer (test/observability
@@ -588,8 +648,15 @@ fn decode(raw: &[u8], want_key: &str, want_offset: u64, want_len: u64) -> Option
 /// writing each block (temp file → fsync → atomic rename → index insert) and then
 /// trimming the LRU tail back under budget. Also services self-heal deletes and
 /// flush acks. Exits on `Shutdown` or a closed channel.
-fn writer_loop(dir: PathBuf, budget_bytes: u64, index: Arc<Mutex<Lru>>, rx: Receiver<Req>) {
+fn writer_loop(
+    dir: PathBuf,
+    budget_bytes: u64,
+    index: Arc<Mutex<Lru>>,
+    writes: Arc<WriteCounters>,
+    rx: Receiver<Req>,
+) {
     let mut tmp_seq: u64 = 0;
+    let mut warner = WriteWarner::default();
     while let Ok(req) = rx.recv() {
         match req {
             Req::Write {
@@ -602,6 +669,7 @@ fn writer_loop(dir: PathBuf, budget_bytes: u64, index: Arc<Mutex<Lru>>, rx: Rece
                 tmp_seq += 1;
                 match write_file(&dir, &name, &encoded, tmp_seq) {
                     Ok(()) => {
+                        writes.written.fetch_add(1, Ordering::Relaxed);
                         let mut idx = index.lock().unwrap();
                         idx.insert(&name, encoded.len() as u64);
                         // Trim the coldest entries until we're back under budget.
@@ -616,9 +684,20 @@ fn writer_loop(dir: PathBuf, budget_bytes: u64, index: Arc<Mutex<Lru>>, rx: Rece
                             let _ = fs::remove_file(file_path_in(&dir, &victim));
                         }
                     }
-                    Err(_) => {
+                    Err(error) => {
                         // A failed write just means a future miss refetches; the
-                        // index was never told about it, so nothing to undo.
+                        // index was never told about it, so nothing to undo. But a
+                        // cache that cannot be written is one that never helps, so
+                        // it is counted and reported.
+                        writes.failed.fetch_add(1, Ordering::Relaxed);
+                        if let Some(failures) = warner.failure(Instant::now()) {
+                            tracing::warn!(
+                                dir = %dir.display(),
+                                error = %format!("{error:#}"),
+                                failures,
+                                "disk cache write failed: blocks are not being cached on disk"
+                            );
+                        }
                     }
                 }
             }
@@ -633,6 +712,37 @@ fn writer_loop(dir: PathBuf, budget_bytes: u64, index: Arc<Mutex<Lru>>, rx: Rece
     }
 }
 
+/// Spaces out the warnings about failing writes ([`WRITE_WARN_INTERVAL`]).
+#[derive(Default)]
+struct WriteWarner {
+    last: Option<Instant>,
+    unreported: u64,
+}
+
+impl WriteWarner {
+    /// Note a failure at `now`. `Some(n)` when it is time to warn, with the number of
+    /// failures since the last warning, this one included.
+    fn failure(&mut self, now: Instant) -> Option<u64> {
+        self.unreported += 1;
+        let due = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= WRITE_WARN_INTERVAL);
+        due.then(|| {
+            self.last = Some(now);
+            std::mem::take(&mut self.unreported)
+        })
+    }
+}
+
+/// Create and remove a file in `dir`, to find out at startup whether blocks can be
+/// cached there. `create_dir_all` succeeds on an existing directory owned by another
+/// user, so it does not tell.
+fn probe_writable(dir: &Path) -> std::io::Result<()> {
+    let probe = dir.join(format!(".slater-write-test-{}", std::process::id()));
+    fs::write(&probe, b"ok")?;
+    fs::remove_file(&probe)
+}
+
 /// Write `bytes` to the cache file for `name` atomically: a uniquely-named temp
 /// file in the same shard dir, fsync'd, then renamed into place (so a torn write
 /// never leaves a half-file under the real name; concurrent identical writes are
@@ -642,12 +752,17 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8], seq: u64) -> Result<()> {
     fs::create_dir_all(&shard)?;
     let final_path = shard.join(name);
     let tmp_path = shard.join(format!("{name}.tmp{seq}"));
-    {
+    let written = (|| {
         let mut f = fs::File::create(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        fs::rename(&tmp_path, &final_path)
+    })();
+    if let Err(e) = written {
+        // A full disk must not also fill up with half-written temp files.
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
     }
-    fs::rename(&tmp_path, &final_path)?;
     Ok(())
 }
 
@@ -712,13 +827,23 @@ struct CachingRandomReadAt {
     cache: Arc<DiskCache>,
 }
 
+impl CachingRandomReadAt {
+    /// Read from the disk cache, counted as a disk read when it answers.
+    fn cached(&self, offset: u64, len: u64) -> Option<Vec<u8>> {
+        let start = Instant::now();
+        let bytes = self.cache.get(&self.key, offset, len)?;
+        iostats::disk_read(len, start.elapsed());
+        Some(bytes)
+    }
+}
+
 impl RandomReadAt for CachingRandomReadAt {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
         let len = buf.len() as u64;
-        if let Some(bytes) = self.cache.get(&self.key, offset, len) {
+        if let Some(bytes) = self.cached(offset, len) {
             buf.copy_from_slice(&bytes);
             return Ok(());
         }
@@ -740,7 +865,7 @@ impl RandomReadAt for CachingRandomReadAt {
         let mut miss_idx = Vec::new();
         let mut miss_ranges = Vec::new();
         for (i, &(offset, len)) in ranges.iter().enumerate() {
-            match self.cache.get(&self.key, offset, len) {
+            match self.cached(offset, len) {
                 Some(bytes) => out.push(Some(bytes)),
                 None => {
                     out.push(None);
@@ -1079,6 +1204,76 @@ mod tests {
         fn exists(&self, key: &str) -> Result<bool> {
             self.inner.exists(key)
         }
+    }
+
+    #[test]
+    fn a_cold_read_then_a_disk_read_are_counted_in_their_own_tiers() {
+        let dir = tempdir::Guard::new();
+        let cache = DiskCache::open(dir.path(), 1 << 20, TEST_QUEUE_BUDGET).unwrap();
+        let mem = MemObjectStore::new();
+        mem.put("k", &[7u8; 1000], None).unwrap();
+        let store = CachingObjectStore::new(
+            Arc::new(crate::store::metered::MeteredObjectStore::new(Arc::new(
+                mem,
+            ))),
+            cache.clone(),
+        );
+        let obj = store.open("k").unwrap();
+        let read = || {
+            let tally = Arc::new(iostats::IoTally::default());
+            let _scope = iostats::enter(tally.clone());
+            let mut buf = [0u8; 100];
+            obj.read_exact_at(&mut buf, 0).unwrap();
+            obj.read_ranges(&[(100, 50), (200, 50)]).unwrap();
+            let c = tally.counts();
+            ((c.cold.reads, c.cold.bytes), (c.disk.reads, c.disk.bytes))
+        };
+
+        assert_eq!(read(), ((3, 200), (0, 0)), "nothing cached yet");
+        cache.flush();
+        assert_eq!(read(), ((0, 0), (3, 200)), "all from disk");
+
+        let stats = cache.stats();
+        assert_eq!((stats.written, stats.failed, stats.dropped), (3, 0, 0));
+        assert_eq!(stats.budget_bytes, 1 << 20);
+        assert!(stats.bytes > 200, "file sizes, headers included");
+    }
+
+    /// What an unwritable directory does: reads keep working, and the failures are
+    /// counted. (Shard names are taken by plain files, because permission bits would not
+    /// stop a test running as root.)
+    #[test]
+    fn failed_writes_are_counted_and_reads_still_work() {
+        let dir = tempdir::Guard::new();
+        for shard in 0..=255u8 {
+            std::fs::write(dir.path().join(format!("{shard:02x}")), b"").unwrap();
+        }
+        let cache = DiskCache::open(dir.path(), 1 << 20, TEST_QUEUE_BUDGET).unwrap();
+        cache.put_async("k", 0, b"block");
+        cache.flush();
+        assert_eq!(cache.get("k", 0, 5), None);
+        let stats = cache.stats();
+        assert_eq!((stats.written, stats.failed, stats.bytes), (0, 1, 0));
+    }
+
+    #[test]
+    fn the_startup_probe_tells_a_usable_directory_from_an_unusable_one() {
+        let dir = tempdir::Guard::new();
+        probe_writable(dir.path()).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let not_a_dir = dir.path().join("file");
+        std::fs::write(&not_a_dir, b"").unwrap();
+        assert!(probe_writable(&not_a_dir).is_err());
+    }
+
+    #[test]
+    fn write_warnings_are_spaced_and_report_what_they_skipped() {
+        let t0 = Instant::now();
+        let mut w = WriteWarner::default();
+        assert_eq!(w.failure(t0), Some(1), "the first failure warns at once");
+        assert_eq!(w.failure(t0), None);
+        assert_eq!(w.failure(t0 + WRITE_WARN_INTERVAL / 2), None);
+        assert_eq!(w.failure(t0 + WRITE_WARN_INTERVAL), Some(3));
     }
 
     #[test]

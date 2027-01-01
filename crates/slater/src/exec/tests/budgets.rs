@@ -2143,3 +2143,29 @@ fn budget_resets_between_runs() {
         .expect("the budget must reset between runs");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Reads made by the fanout pool's workers count against the query that asked for them,
+/// not against nobody.
+#[test]
+fn pool_workers_count_their_reads_against_the_query() {
+    use crate::cache::{BlockKey, FileKind};
+    let cache = BlockCache::new(1 << 20);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let tally = Arc::new(iostats::IoTally::default());
+    let _scope = iostats::enter(tally.clone());
+    let items: Vec<u32> = (0..64).collect();
+    let gen = graph_format::ids::Generation(uuid::Uuid::nil());
+    for _ in 0..2 {
+        par_gather(Some(&pool), &items, 1, |&block| {
+            cache.get_or_try_insert(BlockKey::new(gen, FileKind::Topology, block), || {
+                Ok(vec![0u8; 8])
+            })
+        })
+        .unwrap();
+    }
+    let io = tally.counts();
+    assert_eq!((io.block_hits, io.block_misses), (64, 64));
+}

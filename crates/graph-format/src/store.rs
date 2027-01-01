@@ -31,6 +31,7 @@ pub mod fs;
 #[cfg(feature = "gcs")]
 pub mod gcs;
 pub mod mem;
+pub mod metered;
 #[cfg(feature = "s3")]
 pub mod s3;
 

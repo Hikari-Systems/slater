@@ -5,6 +5,8 @@
 //! consts and helpers stay in the parent, reached via `use super::*`; the parent
 //! re-exports this module's items so sibling modules can call them by name.
 
+use graph_format::iostats::{self, IoCounts, IoTally};
+
 use super::*;
 
 pub(crate) async fn run_query(
@@ -64,11 +66,16 @@ pub(crate) async fn run_query(
             let exec_span = tracing::info_span!(parent: &parent, "slater.execute");
             let exec_guard = exec_span.enter();
             // Per-query instrumentation (only when `instrument`): wall-clock split into
-            // execute vs encode, and the block-cache hit/miss/eviction delta this query
-            // caused (the counters are process-wide, so we snapshot before/after). A
-            // result-cache hit skips execution, which shows up as exec_ms ≈ 0.
+            // execute vs encode, and the tally of where this query's reads were served
+            // from, which its pool workers carry too. A result-cache hit skips execution,
+            // which shows up as exec_ms ≈ 0. The report goes out when it drops, on the
+            // failure paths as well.
             let t_start = instrument.then(Instant::now);
-            let blk_before = instrument.then(|| cache.metrics());
+            let tally = instrument.then(Arc::<IoTally>::default);
+            let _io_scope = tally.clone().map(iostats::enter);
+            let _io_report = tally
+                .clone()
+                .map(|t| super::telemetry::IoReport::new(&exec_span, metric_graph.clone(), t));
 
             // Result-cache lookup (skipped for non-deterministic queries), then
             // execute-and-cache on a miss.
@@ -145,33 +152,14 @@ pub(crate) async fn run_query(
                 rows.push(encoded);
             }
 
-            let timing = if instrument {
+            let timing = if let Some(tally) = tally {
                 let t_end = Instant::now();
-                let blk_after = cache.metrics();
-                let blk_before = blk_before.unwrap();
-                {
-                    // On the execute span (the cache traffic is execution's, plus the
-                    // record lookups encode makes through the same cache).
-                    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-                    let hits = blk_after.hits.saturating_sub(blk_before.hits);
-                    let misses = blk_after.misses.saturating_sub(blk_before.misses);
-                    exec_span.set_attribute("slater.block_cache.hits", hits as i64);
-                    exec_span.set_attribute("slater.block_cache.misses", misses as i64);
-                    let m = super::telemetry::metrics();
-                    let graph = super::telemetry::kv("db.namespace", metric_graph);
-                    m.block_cache.add(
-                        hits,
-                        &[graph.clone(), super::telemetry::kv("result", "hit")],
-                    );
-                    m.block_cache.add(
-                        misses,
-                        &[graph.clone(), super::telemetry::kv("result", "miss")],
-                    );
-                    if cacheable {
-                        let result = if result_cache_hit { "hit" } else { "miss" };
-                        m.result_cache
-                            .add(1, &[graph, super::telemetry::kv("result", result)]);
-                    }
+                if cacheable {
+                    use super::telemetry::kv;
+                    let result = if result_cache_hit { "hit" } else { "miss" };
+                    super::telemetry::metrics()
+                        .result_cache
+                        .add(1, &[kv("db.namespace", metric_graph), kv("result", result)]);
                 }
                 let t_start = t_start.unwrap();
                 let t_after_exec = t_after_exec.unwrap();
@@ -182,9 +170,8 @@ pub(crate) async fn run_query(
                     encode_ms: (t_end - t_after_exec).as_secs_f64() * 1e3,
                     total_ms: (t_end - t_start).as_secs_f64() * 1e3,
                     rows: rows.len(),
-                    blk_hits: blk_after.hits.saturating_sub(blk_before.hits),
-                    blk_misses: blk_after.misses.saturating_sub(blk_before.misses),
-                    blk_evictions: blk_after.evictions.saturating_sub(blk_before.evictions),
+                    // The encode phase's record lookups are in here too.
+                    io: tally.counts(),
                 })
             } else {
                 None
@@ -196,10 +183,10 @@ pub(crate) async fn run_query(
     match join {
         Ok(Ok((out, timing))) => {
             // Only ever `Some` when the info level was active (see `instrument`).
-            // A block-cache miss is a cold block read (pread + decompress); many
-            // misses on a small query is the signature of an unindexed scan. A high
-            // total_ms with result_cache=miss and many blk_misses points at exactly
-            // that.
+            // A block-cache miss reads and decompresses a block; many misses on a small
+            // query is the signature of an unindexed scan. disk_* and cold_* say where
+            // those reads went: a high total_ms that is mostly cold_ms is a query
+            // waiting on the object store.
             // Feed the diagnostics latency histogram (no-op when disabled). When
             // diagnostics are on, `instrument` is true so `timing` is always Some.
             let total_ms = timing.as_ref().map(|t| t.total_ms);
@@ -214,10 +201,17 @@ pub(crate) async fn run_query(
                     exec_ms = format_args!("{:.1}", t.exec_ms),
                     encode_ms = format_args!("{:.1}", t.encode_ms),
                     total_ms = format_args!("{:.1}", t.total_ms),
-                    blk_hits = t.blk_hits,
-                    blk_misses = t.blk_misses,
-                    blk_hit_ratio = format_args!("{:.2}", hit_ratio(t.blk_hits, t.blk_misses)),
-                    blk_evicted = t.blk_evictions,
+                    blk_hits = t.io.block_hits,
+                    blk_misses = t.io.block_misses,
+                    blk_hit_ratio =
+                        format_args!("{:.2}", hit_ratio(t.io.block_hits, t.io.block_misses)),
+                    blk_evicted = t.io.block_evictions,
+                    disk_reads = t.io.disk.reads,
+                    disk_bytes = t.io.disk.bytes,
+                    disk_ms = format_args!("{:.1}", t.io.disk.millis()),
+                    cold_reads = t.io.cold.reads,
+                    cold_bytes = t.io.cold.bytes,
+                    cold_ms = format_args!("{:.1}", t.io.cold.millis()),
                     query = %log_query(query),
                     "query executed"
                 );
@@ -259,7 +253,7 @@ pub(crate) async fn run_query(
 /// blocking task produces.
 type EncodedRows = (Vec<String>, Vec<Vec<PsValue>>);
 
-/// Per-query timing + cache-delta, captured inside the blocking task and logged
+/// Per-query timing + I/O counts, captured inside the blocking task and logged
 /// once the result returns (see [`run_query`]).
 struct QueryTiming {
     result_cache_hit: bool,
@@ -270,9 +264,7 @@ struct QueryTiming {
     encode_ms: f64,
     total_ms: f64,
     rows: usize,
-    blk_hits: u64,
-    blk_misses: u64,
-    blk_evictions: u64,
+    io: IoCounts,
 }
 
 /// Block-cache hit ratio `hits / (hits + misses)` for a single query, as a

@@ -29,7 +29,9 @@
 //! values (query text, user, peer address) are span attributes only.
 
 use std::net::SocketAddr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+use graph_format::iostats::{IoCounts, IoTally};
 
 use opentelemetry::metrics::{Counter, Histogram};
 use opentelemetry::trace::Status;
@@ -226,6 +228,9 @@ pub(crate) struct Metrics {
     pub(crate) block_cache: Counter<u64>,
     pub(crate) result_cache: Counter<u64>,
     pub(crate) consolidation_duration: Histogram<f64>,
+    pub(crate) storage_reads: Counter<u64>,
+    pub(crate) storage_read_bytes: Counter<u64>,
+    pub(crate) storage_read_time: Counter<f64>,
 }
 
 /// The server's instruments, created on first use.
@@ -260,8 +265,118 @@ pub(crate) fn metrics() -> &'static Metrics {
                 .with_description("Consolidation wall time: dump, rebuild, swap and retire")
                 .with_boundaries(CONSOLIDATION_DURATION_BUCKETS.to_vec())
                 .build(),
+            storage_reads: m
+                .u64_counter("slater.storage.reads")
+                .with_unit("{read}")
+                .with_description("Reads by queries below the block cache, by tier (disk/cold)")
+                .build(),
+            storage_read_bytes: m
+                .u64_counter("slater.storage.read_bytes")
+                .with_unit("By")
+                .with_description("Bytes read by queries below the block cache, by tier")
+                .build(),
+            storage_read_time: m
+                .f64_counter("slater.storage.read_time")
+                .with_unit("s")
+                .with_description(
+                    "Time queries spent waiting for those reads, by tier, summed over threads",
+                )
+                .build(),
         }
     })
+}
+
+/// Reports where a query's reads were served from, on its `slater.execute` span and in
+/// the metrics, when it is dropped. On drop, so that a query that fails or runs into its
+/// deadline is reported too: slow storage is a common reason for exactly that.
+pub(crate) struct IoReport {
+    span: Span,
+    graph: String,
+    tally: Arc<IoTally>,
+}
+
+impl IoReport {
+    pub(crate) fn new(span: &Span, graph: String, tally: Arc<IoTally>) -> Self {
+        Self {
+            span: span.clone(),
+            graph,
+            tally,
+        }
+    }
+}
+
+impl Drop for IoReport {
+    fn drop(&mut self) {
+        let io = self.tally.counts();
+        set_io_attributes(&self.span, &io);
+        let m = metrics();
+        let graph = kv("db.namespace", std::mem::take(&mut self.graph));
+        for (result, n) in [("hit", io.block_hits), ("miss", io.block_misses)] {
+            m.block_cache.add(n, &[graph.clone(), kv("result", result)]);
+        }
+        for (tier, t) in [("disk", io.disk), ("cold", io.cold)] {
+            if t.reads > 0 {
+                let attrs = [graph.clone(), kv("tier", tier)];
+                m.storage_reads.add(t.reads, &attrs);
+                m.storage_read_bytes.add(t.bytes, &attrs);
+                m.storage_read_time.add(t.nanos as f64 / 1e9, &attrs);
+            }
+        }
+    }
+}
+
+fn set_io_attributes(span: &Span, io: &IoCounts) {
+    span.set_attribute("slater.block_cache.hits", io.block_hits as i64);
+    span.set_attribute("slater.block_cache.misses", io.block_misses as i64);
+    span.set_attribute("slater.storage.disk.reads", io.disk.reads as i64);
+    span.set_attribute("slater.storage.disk.bytes", io.disk.bytes as i64);
+    span.set_attribute("slater.storage.disk.duration_ms", io.disk.millis());
+    span.set_attribute("slater.storage.cold.reads", io.cold.reads as i64);
+    span.set_attribute("slater.storage.cold.bytes", io.cold.bytes as i64);
+    span.set_attribute("slater.storage.cold.duration_ms", io.cold.millis());
+}
+
+/// Report the disk cache's size and write outcomes at every metrics push. Holds the
+/// cache weakly: dropping it stops its writer thread, which a metric must not prevent.
+#[cfg(any(feature = "s3", feature = "gcs"))]
+pub(crate) fn observe_disk_cache(cache: &Arc<graph_format::store::diskcache::DiskCache>) {
+    let m = global::meter("slater");
+    let weak = Arc::downgrade(cache);
+    m.u64_observable_counter("slater.disk_cache.writes")
+        .with_unit("{write}")
+        .with_description("Blocks written to the disk cache, by result (ok/failed/dropped)")
+        .with_callback({
+            let weak = weak.clone();
+            move |o| {
+                if let Some(s) = weak.upgrade().map(|c| c.stats()) {
+                    o.observe(s.written, &[kv("result", "ok")]);
+                    o.observe(s.failed, &[kv("result", "failed")]);
+                    o.observe(s.dropped, &[kv("result", "dropped")]);
+                }
+            }
+        })
+        .build();
+    m.u64_observable_gauge("slater.disk_cache.size")
+        .with_unit("By")
+        .with_description("Bytes of blocks held in the disk cache")
+        .with_callback({
+            let weak = weak.clone();
+            move |o| {
+                if let Some(c) = weak.upgrade() {
+                    o.observe(c.stats().bytes, &[]);
+                }
+            }
+        })
+        .build();
+    m.u64_observable_gauge("slater.disk_cache.limit")
+        .with_unit("By")
+        .with_description("Configured size limit of the disk cache")
+        .with_callback(move |o| {
+            if let Some(c) = weak.upgrade() {
+                o.observe(c.stats().budget_bytes, &[]);
+            }
+        })
+        .build();
 }
 
 /// `outcome` for a request metric: `ok`, `client_error` or `error` — the three-way

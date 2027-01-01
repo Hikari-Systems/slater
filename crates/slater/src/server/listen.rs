@@ -15,6 +15,14 @@ pub async fn serve(cfg: AppConfig) -> Result<()> {
     serve_with_listener(cfg, listener).await
 }
 
+/// A remote store with its reads counted as the cold tier of the query telemetry.
+#[cfg(any(feature = "s3", feature = "gcs"))]
+fn metered(store: impl ObjectStore + 'static) -> Arc<dyn ObjectStore> {
+    Arc::new(graph_format::store::metered::MeteredObjectStore::new(
+        Arc::new(store),
+    ))
+}
+
 /// Construct the storage backend from config: the local filesystem rooted at
 /// `data_dir` (default), or an S3 object store. The `s3` backend requires the
 /// binary to be built with the `s3` cargo feature.
@@ -43,7 +51,7 @@ pub(crate) fn build_store(cfg: &AppConfig) -> Result<Arc<dyn ObjectStore>> {
                 };
                 let store = graph_format::store::s3::S3ObjectStore::connect(&scfg)
                     .context("connect S3 data backend")?;
-                let store: Arc<dyn ObjectStore> = Arc::new(store);
+                let store = metered(store);
                 // Optional local-disk second cache tier in front of S3.
                 if s.disk_cache_bytes > 0 {
                     if s.disk_cache_dir.is_empty() {
@@ -61,6 +69,7 @@ pub(crate) fn build_store(cfg: &AppConfig) -> Result<Arc<dyn ObjectStore>> {
                         ),
                     )
                     .context("open S3 disk cache")?;
+                    super::telemetry::observe_disk_cache(&cache);
                     Ok(Arc::new(
                         graph_format::store::diskcache::CachingObjectStore::new(store, cache),
                     ))
@@ -92,7 +101,7 @@ pub(crate) fn build_store(cfg: &AppConfig) -> Result<Arc<dyn ObjectStore>> {
                 };
                 let store = graph_format::store::gcs::GcsObjectStore::connect(&gcfg)
                     .context("connect GCS data backend")?;
-                let store: Arc<dyn ObjectStore> = Arc::new(store);
+                let store = metered(store);
                 // Optional local-disk second cache tier in front of GCS (the same
                 // backend-agnostic decorator used for S3).
                 if g.disk_cache_bytes > 0 {
@@ -111,6 +120,7 @@ pub(crate) fn build_store(cfg: &AppConfig) -> Result<Arc<dyn ObjectStore>> {
                         ),
                     )
                     .context("open GCS disk cache")?;
+                    super::telemetry::observe_disk_cache(&cache);
                     Ok(Arc::new(
                         graph_format::store::diskcache::CachingObjectStore::new(store, cache),
                     ))

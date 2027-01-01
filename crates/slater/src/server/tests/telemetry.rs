@@ -292,3 +292,87 @@ fn the_builder_child_receives_the_builder_span_as_its_traceparent() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A context whose graphs are read through a metered in-memory store, as a remote
+/// backend's are: every block that misses memory is a cold read.
+fn build_remote_ctx(tag: &str) -> (std::path::PathBuf, Arc<ConnCtx>) {
+    use graph_format::store::{mem::MemObjectStore, metered::MeteredObjectStore};
+    let (root, mut ctx) = build_ctx(tag);
+    let mem = MemObjectStore::new();
+    load_dir_into_mem(&mem, &root, &root);
+    let graphs = Graphs::open_all_with_store(
+        Arc::new(MeteredObjectStore::new(Arc::new(mem))),
+        None,
+        true,
+        None,
+        crate::degree_column::DegreeResidency::Lazy,
+        None,
+    )
+    .unwrap();
+    Arc::get_mut(&mut ctx).expect("not shared yet").graphs = Arc::new(graphs);
+    (root, ctx)
+}
+
+fn execute_span_for(marker: &str) -> SpanData {
+    children_of(&run_span_for(marker))
+        .into_iter()
+        .find(|s| s.name == "slater.execute")
+        .unwrap()
+}
+
+fn attr_i64(span: &SpanData, key: &str) -> i64 {
+    match attr(span, key) {
+        Some(OtelValue::I64(n)) => *n,
+        other => panic!("{key} is {other:?}"),
+    }
+}
+
+/// The execute span says which tier a query's reads came from: the object store the
+/// first time, mostly memory once the blocks are cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_execute_span_says_where_reads_were_served_from() {
+    harness();
+    let (_root, ctx) = build_remote_ctx("otel_tiers");
+    for marker in ["otel-marker-5-first", "otel-marker-5-again"] {
+        // A different literal each time, so the result cache cannot answer the second.
+        let q = format!("MATCH (n:Person) RETURN n.name, '{marker}' AS m");
+        run(&ctx, &q, PsValue::Map(vec![])).await.expect("runs");
+    }
+
+    let first = execute_span_for("otel-marker-5-first");
+    assert!(attr_i64(&first, "slater.block_cache.misses") > 0);
+    assert!(attr_i64(&first, "slater.storage.cold.reads") > 0);
+    assert!(attr_i64(&first, "slater.storage.cold.bytes") > 0);
+    assert!(matches!(
+        attr(&first, "slater.storage.cold.duration_ms"),
+        Some(OtelValue::F64(ms)) if *ms > 0.0
+    ));
+    assert_eq!(attr_i64(&first, "slater.storage.disk.reads"), 0);
+
+    let again = execute_span_for("otel-marker-5-again");
+    assert!(attr_i64(&again, "slater.block_cache.hits") > 0);
+    assert_eq!(attr_i64(&again, "slater.block_cache.misses"), 0);
+    // Not zero: the label postings are read past the block cache, every time. That read
+    // is the kind the block-cache counts alone never showed.
+    assert!(
+        attr_i64(&again, "slater.storage.cold.reads")
+            < attr_i64(&first, "slater.storage.cold.reads")
+    );
+}
+
+/// A query that fails still reports its reads: one that ran out of time waiting on
+/// storage is the one worth explaining.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_query_reports_its_reads_too() {
+    harness();
+    let (_root, ctx) = build_remote_ctx("otel_tiers_failed");
+    run(
+        &ctx,
+        "MATCH (n:Person) UNWIND range(1, 200000) AS x RETURN n.name, x, 'otel-marker-6' AS m",
+        PsValue::Map(vec![]),
+    )
+    .await
+    .expect_err("past the 100 000-row cap");
+    let exec = execute_span_for("otel-marker-6");
+    assert!(attr_i64(&exec, "slater.storage.cold.reads") > 0);
+}

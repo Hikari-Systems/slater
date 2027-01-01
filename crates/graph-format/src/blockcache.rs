@@ -428,9 +428,11 @@ impl BlockCache {
             entry.touch(now_ms);
             let value = entry.value.clone();
             shard.hits.fetch_add(1, Ordering::Relaxed);
+            crate::iostats::block_hit();
             return Ok(value);
         }
         shard.misses.fetch_add(1, Ordering::Relaxed);
+        crate::iostats::block_miss();
         let value = Arc::new(load()?);
         let (canonical, evicted) = shard
             .inner
@@ -439,6 +441,7 @@ impl BlockCache {
             .insert(key, value, self.now_ms());
         if evicted > 0 {
             shard.evictions.fetch_add(evicted, Ordering::Relaxed);
+            crate::iostats::block_evicted(evicted);
         }
         Ok(canonical)
     }

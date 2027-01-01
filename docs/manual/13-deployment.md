@@ -123,8 +123,34 @@ slater healthcheck [HOST] [PORT]      # exit 0 = healthy, 1 = not
 one-line summary after it runs:
 
 ```
-INFO query executed graph=social cost=0 rows=1 result_cache="miss" exec_ms=0.0 encode_ms=0.0 total_ms=0.0 blk_hits=0 blk_misses=0 blk_hit_ratio=0.00 blk_evicted=0 query=MATCH (n) RETURN count(*) AS nodes
+INFO query executed graph=social cost=0 rows=1 result_cache="miss" exec_ms=0.0 encode_ms=0.0 total_ms=0.0 blk_hits=0 blk_misses=0 blk_hit_ratio=0.00 blk_evicted=0 disk_reads=0 disk_bytes=0 disk_ms=0.0 cold_reads=0 cold_bytes=0 cold_ms=0.0 query=MATCH (n) RETURN count(*) AS nodes
 ```
+
+The last groups say where the query's reads were served from. They count this query
+only, including work it ran on the fan-out pool:
+
+| Tier | Log fields | `slater.execute` attributes |
+|---|---|---|
+| Memory (block cache) | `blk_hits`, `blk_misses`, `blk_evicted` | `slater.block_cache.hits`, `.misses` |
+| Local disk cache | `disk_reads`, `disk_bytes`, `disk_ms` | `slater.storage.disk.reads`, `.bytes`, `.duration_ms` |
+| Cold storage (S3/GCS) | `cold_reads`, `cold_bytes`, `cold_ms` | `slater.storage.cold.reads`, `.bytes`, `.duration_ms` |
+
+The tiers do not add up exactly. Memory counts blocks asked for. Disk and cold count
+reads, and some reads (full-text postings, for one) bypass the block cache, so they
+appear there without a block-cache miss. Times are summed over the threads that waited,
+so a parallel query can show more than its `exec_ms`. With the `fs` backend, disk and
+cold stay at 0.
+
+A slow query with a high `cold_ms` is waiting on the object store. If repeating it does
+not move those reads to `disk_reads`, the disk cache is not keeping them: look for the
+warning below, or for a `diskCacheBytes` that is too small.
+
+**An unwritable disk cache** does not stop the server, but every read that misses memory
+then goes to the object store. slater logs a `WARN` at startup when it cannot write to
+`diskCacheDir`, and another (at most every five minutes) while writes are failing. The
+container runs as uid 1000, so a bind-mounted cache directory must be writable by the
+host user that uid maps to. Under rootless Podman, set that with
+`podman unshare chown 1000:1000 <dir>`.
 
 `debug` adds wire- and SDK-level tracing. Failed queries log at `warn`.
 
@@ -174,7 +200,7 @@ connections open for hours, which would bury every request in one huge trace.
 bolt.run                  server span: db.namespace, db.operation.name, db.query.text,
 │                                      enduser.id, client.address, error.type
 ├─ slater.parse           parse, on the blocking pool (slater.parse.ok)
-├─ slater.execute         result-cache hit, cost, rows, block-cache hits/misses
+├─ slater.execute         result-cache hit, cost, rows, reads by tier (memory/disk/cold)
 ├─ slater.encode          PackStream encoding of the result
 ├─ slater.write           a write statement: WAL append + fsync + memtable apply
 └─ slater.consolidate     CALL slater.consolidate() (or an automatic one, as its own root)
@@ -205,6 +231,12 @@ so the error rate counts what the server got wrong.
 |---|---|---|
 | `slater.request.duration` | s | `db.namespace`, `db.operation.name`, `outcome` (`ok`/`client_error`/`error`) |
 | `slater.block_cache.accesses` | `{access}` | `db.namespace`, `result` (`hit`/`miss`) |
+| `slater.storage.reads` | `{read}` | `db.namespace`, `tier` (`disk`/`cold`) |
+| `slater.storage.read_bytes` | By | `db.namespace`, `tier` |
+| `slater.storage.read_time` | s | `db.namespace`, `tier` |
+| `slater.disk_cache.writes` | `{write}` | `result` (`ok`/`failed`/`dropped`) |
+| `slater.disk_cache.size` | By | |
+| `slater.disk_cache.limit` | By | |
 | `slater.result_cache.lookups` | `{lookup}` | `db.namespace`, `result` |
 | `slater.consolidation.duration` | s | `db.namespace`, `outcome` |
 

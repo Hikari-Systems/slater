@@ -70,6 +70,7 @@ pub mod histogram;
 pub mod hubdegree;
 pub mod ids;
 pub mod integrity;
+pub mod iostats;
 pub mod isam;
 pub mod manifest;
 pub mod membudget;

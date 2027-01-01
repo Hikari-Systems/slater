@@ -53,7 +53,7 @@ use graph_format::pq::{AdcTable, ResidentPq};
 use graph_format::segvamana::SegmentVamanaIndex;
 use graph_format::vamana::{self, beam_search};
 use graph_format::vectors::{self, VectorEntry};
-use graph_format::{columns, nodelabels, topology};
+use graph_format::{columns, iostats, nodelabels, topology};
 use rayon::prelude::*;
 use slater_scalar::ArithmeticOverflow;
 
@@ -2122,7 +2122,16 @@ fn par_gather<I: Sync, T: Send>(
     f: impl Fn(&I) -> Result<T> + Sync + Send,
 ) -> Result<Vec<T>> {
     match pool {
-        Some(p) if items.len() >= min_batch => p.install(|| items.par_iter().map(&f).collect()),
+        Some(p) if items.len() >= min_batch => {
+            // The workers' reads belong to this query, so they count against its tally.
+            let tally = iostats::current();
+            p.install(|| {
+                items
+                    .par_iter()
+                    .map_init(|| tally.clone().map(iostats::enter), |_scope, i| f(i))
+                    .collect()
+            })
+        }
         _ => items.iter().map(&f).collect(),
     }
 }
