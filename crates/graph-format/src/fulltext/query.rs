@@ -8,11 +8,14 @@
 //! group        := filter_group | term_group
 //! filter_group := '(' '@' field ':' value ('|' value)* ')'
 //! term_group   := '(' term (('|') term)* ')'
+//! term         := word | word '*' | '*' word | '*' word '*'
 //! value        := '"' escaped* '"'
 //! ```
 //!
-//! That is not a subset chosen for convenience — it is everything that can arrive.
-//! Graphiti builds its query with `build_falkor_fulltext_query`, which emits exactly
+//! The wildcard forms are RediSearch's prefix, suffix and infix terms, for a client that
+//! wants a substring search. The rest is not a subset chosen for convenience — it is
+//! everything that can arrive from graphiti, which never sends a `*`. Graphiti builds its
+//! query with `build_falkor_fulltext_query`, which emits exactly
 //! `(@group_id:"g1"|"g2") (term1 | term2)`, and runs `sanitize_falkor_fulltext_query` over
 //! the user's text first, replacing every character that could spell a phrase, wildcard,
 //! negation, range or nested boolean with whitespace. Those constructs are unreachable, so
@@ -38,8 +41,8 @@
 
 use anyhow::{bail, Context, Result};
 
-use super::search::{FilterAlternative, FulltextQuery};
-use super::Analyzer;
+use super::search::{FilterAlternative, FulltextQuery, TermPattern};
+use super::{is_separator, Analyzer};
 
 /// Parse `input` against an index's declared `properties` (position = field id) and
 /// `analyzer`.
@@ -69,8 +72,8 @@ pub fn parse_query(
             bail!(
                 "unsupported full-text query syntax at byte {}: expected '(' but found {:?}. \
                  Slater accepts `(@field:\"value\") (term | term)` — the form \
-                 db.idx.fulltext.query* is given; phrases, wildcards, negation and ranges \
-                 are not supported",
+                 db.idx.fulltext.query* is given, where a term may be `word*`, `*word` or \
+                 `*word*`; phrases, other wildcards, negation and ranges are not supported",
                 p.i,
                 input[p.i..].chars().next().unwrap_or('?')
             );
@@ -84,7 +87,7 @@ pub fn parse_query(
                 bail!("full-text query has more than one term group; expected at most one");
             }
             saw_terms = true;
-            out.terms = p.term_group()?;
+            (out.terms, out.patterns) = p.term_group()?;
         }
         p.ws();
     }
@@ -199,8 +202,9 @@ impl<'a> Parser<'a> {
     }
 
     /// `term (| term)*)` — the leading `(` is already consumed.
-    fn term_group(&mut self) -> Result<Vec<String>> {
+    fn term_group(&mut self) -> Result<(Vec<String>, Vec<TermPattern>)> {
         let mut terms = Vec::new();
+        let mut patterns = Vec::new();
         loop {
             self.ws();
             if self.s.get(self.i) == Some(&b')') {
@@ -224,14 +228,45 @@ impl<'a> Parser<'a> {
             // graphiti passes query words through with their original case (it lowercases
             // only to test a stopword). A term that analyzes away — a stopword that
             // survived, or punctuation — simply drops out.
-            terms.extend(self.analyzer.terms(raw));
+            match wildcard(raw)? {
+                Some(p) if !patterns.contains(&p) => patterns.push(p),
+                Some(_) => {}
+                None => terms.extend(self.analyzer.terms(raw)),
+            }
             self.ws();
             if self.s.get(self.i) == Some(&b'|') {
                 self.i += 1;
             }
         }
-        Ok(terms)
+        Ok((terms, patterns))
     }
+}
+
+/// `word*`, `*word` or `*word*` as a [`TermPattern`]; `None` when `raw` has no `*` at
+/// either end and is an ordinary term.
+///
+/// The text is lowercased like a term, but not checked against the stopwords: `the*` asks
+/// for `therapy`, which is indexed, not for `the`. It must lie within one term, since a
+/// pattern is matched against one term at a time: `*non-small*` could only ever match
+/// nothing, and saying so beats answering with an empty result.
+fn wildcard(raw: &str) -> Result<Option<TermPattern>> {
+    let (open_start, rest) = raw.strip_prefix('*').map_or((false, raw), |r| (true, r));
+    let (open_end, word) = rest.strip_suffix('*').map_or((false, rest), |r| (true, r));
+    if !open_start && !open_end {
+        return Ok(None);
+    }
+    if word.is_empty() || word.contains(is_separator) {
+        bail!(
+            "unsupported full-text wildcard {raw:?}: a '*' may only start or end a single \
+             word, as in `word*`, `*word` or `*word*`"
+        );
+    }
+    let word = word.to_lowercase();
+    Ok(Some(match (open_start, open_end) {
+        (true, true) => TermPattern::Contains(word),
+        (true, false) => TermPattern::Suffix(word),
+        _ => TermPattern::Prefix(word),
+    }))
 }
 
 #[cfg(test)]
@@ -399,6 +434,23 @@ mod tests {
         assert!(msg.contains("name, summary, group_id"), "{msg}");
     }
 
+    /// The three wildcard forms, mixed with plain terms. Lowercased like a term, and never
+    /// dropped as a stopword: `the*` asks for the words it starts, not for `the`.
+    #[test]
+    fn a_star_at_either_end_of_a_word_is_a_wildcard() {
+        let q = parse("(Alpha | Bet* | *Gam | *elt* | the* | bet*)").unwrap();
+        assert_eq!(q.terms, ["alpha"]);
+        assert_eq!(
+            q.patterns,
+            [
+                TermPattern::Prefix("bet".into()),
+                TermPattern::Suffix("gam".into()),
+                TermPattern::Contains("elt".into()),
+                TermPattern::Prefix("the".into()),
+            ]
+        );
+    }
+
     /// Everything outside the grammar is refused rather than silently ignored — a query
     /// form Slater cannot answer must not look like a query that matched nothing.
     #[test]
@@ -412,6 +464,10 @@ mod tests {
             r#"(@group_id) (a)"#,           // no colon
             r#"(@group_id:"g" & "h") (a)"#, // an operator that cannot arrive
             r#"(@group_id:"g\"#,            // trailing backslash
+            "(*)",                          // a wildcard with no word
+            "(**)",                         //
+            "(*non-small*)",                // a wildcard across a separator
+            "(al*pha*)",                    // a '*' inside a word
         ] {
             assert!(parse(bad).is_err(), "should have been refused: {bad:?}");
         }
@@ -423,7 +479,7 @@ mod tests {
     fn the_refusal_names_what_is_accepted() {
         let msg = format!("{:#}", parse("alpha*").unwrap_err());
         assert!(
-            msg.contains("phrases, wildcards, negation and ranges"),
+            msg.contains("phrases, other wildcards, negation and ranges"),
             "{msg}"
         );
     }

@@ -1213,6 +1213,53 @@ fn check_offset_table(offsets: &[u32], data_len: usize) -> Result<()> {
     Ok(())
 }
 
+/// Reads records one at a time, keeping the last block it decompressed.
+///
+/// [`BlockFileReader::read_record_global`] decompresses a whole block per call, so reading
+/// neighbouring records through it pays for their block once each. Through a cursor they pay
+/// once between them, as long as the caller asks in an order that keeps them together —
+/// ascending is enough. Holds one decompressed block, whatever the number of reads.
+pub struct RecordCursor<'a> {
+    reader: &'a BlockFileReader,
+    held: Option<HeldBlock>,
+}
+
+struct HeldBlock {
+    block: BlockId,
+    offsets: Vec<u32>,
+    raw: Vec<u8>,
+    /// Where the record data starts in `raw`.
+    data_start: usize,
+}
+
+impl<'a> RecordCursor<'a> {
+    pub fn new(reader: &'a BlockFileReader) -> Self {
+        Self { reader, held: None }
+    }
+
+    /// The `global`-th record (append order), valid until the next read.
+    pub fn read(&mut self, global: u64) -> Result<&[u8]> {
+        let loc = self.reader.locate(global)?;
+        let held = match self.held.take() {
+            Some(h) if h.block == loc.block => h,
+            _ => {
+                let raw = self.reader.read_block(loc.block)?;
+                let (offsets, data) = parse_block(&raw)?;
+                let data_start = raw.len() - data.len();
+                HeldBlock {
+                    block: loc.block,
+                    offsets,
+                    raw,
+                    data_start,
+                }
+            }
+        };
+        let held = self.held.insert(held);
+        record_from_block(&held.offsets, &held.raw[held.data_start..], loc.slot)
+            .with_context(|| format!("block {}", loc.block.0))
+    }
+}
+
 /// Parse a decompressed block into its `(count+1)` slot offsets and the record
 /// data region. Exposed so callers that already hold a cached decompressed block
 /// can slice records without a second decode.
@@ -1301,6 +1348,27 @@ mod tests {
     /// A file cipher for `name`, for the tests that hold a generation cipher directly.
     fn file_cipher(c: &Arc<BlockCipher>, name: &str) -> Arc<FileCipher> {
         bind(&Some(c.clone()), name).unwrap()
+    }
+
+    /// A cursor returns what a one-off read returns, in any order, and keeps working after
+    /// a record it refused.
+    #[test]
+    fn a_cursor_reads_the_same_records_in_any_order() {
+        let path = tmp("cursor");
+        let mut w = BlockFileWriter::create(&path, 128, 3).unwrap();
+        for i in 0..500u64 {
+            w.append_record(format!("record-{i}").as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        let r = BlockFileReader::open(&path).unwrap();
+        assert!(r.num_blocks() > 10, "{} blocks", r.num_blocks());
+        let mut cursor = RecordCursor::new(&r);
+        for i in (0..500).chain((0..500).map(|i| i * 77 % 500)) {
+            assert_eq!(cursor.read(i).unwrap(), r.read_record_global(i).unwrap());
+        }
+        assert!(cursor.read(500).is_err());
+        assert_eq!(cursor.read(3).unwrap(), b"record-3");
+        let _ = std::fs::remove_file(&path);
     }
 
     // HIK-80: the block-file footer is plaintext even for an encrypted file, and `dir_len` — an

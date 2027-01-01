@@ -799,6 +799,38 @@ impl IsamReader {
         Ok(out)
     }
 
+    /// Visit every `(key, id)` in order, starting at the first key `>= from` (or at the
+    /// beginning for `None`), until `visit` returns `false`. A key that maps to several ids
+    /// is visited once per id, consecutively.
+    ///
+    /// One leaf block is held at a time, so this costs the blocks it passes over and no
+    /// more memory than a single block. It is how a caller tests a condition the sort
+    /// order cannot seek to, such as "the key contains this substring".
+    pub fn scan_entries(
+        &self,
+        from: Option<&Value>,
+        mut visit: impl FnMut(&Value, u64) -> Result<bool>,
+    ) -> Result<()> {
+        // The first key `>= from` can sit inside the last block whose first key is below it.
+        let first = from.map_or(0, |f| {
+            self.top
+                .partition_point(|t| t.first_key.cmp_key(f) == Ordering::Less)
+                .saturating_sub(1)
+        });
+        for b in first..self.top.len() {
+            let entries = self.block(b)?;
+            let start = from.map_or(0, |f| {
+                entries.partition_point(|(k, _)| k.cmp_key(f) == Ordering::Less)
+            });
+            for (k, id) in &entries[start..] {
+                if !visit(k, *id)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Exact-match lookup: all ids whose key equals `key`, sorted ascending.
     pub fn lookup_eq(&self, key: &Value) -> Result<Vec<u64>> {
         if self.top.is_empty() {
@@ -1035,6 +1067,49 @@ mod tests {
             .sum();
         assert_eq!(decoded_bytes(&strs), base + heap);
         assert!(decoded_bytes(&strs) > base, "Str heap must be counted");
+    }
+
+    /// Every entry from any starting point: a key between two keys, one that opens a block,
+    /// and one whose run of ids crosses a block boundary (small blocks and repeated keys
+    /// make all three occur).
+    #[test]
+    fn scan_entries_visits_every_entry_from_any_start() {
+        let path = tmp("scan_entries");
+        let all: Vec<(String, u64)> = (0..300u64)
+            .flat_map(|i| (0..1 + i % 40).map(move |n| (format!("k{:04}", i * 2), i * 100 + n)))
+            .collect();
+        let entries = all.iter().map(|(k, id)| (Value::Str(k.clone()), *id));
+        write_isam(&path, entries.collect(), 256, 3).unwrap();
+        let r = IsamReader::open(&path).unwrap();
+        assert!(r.num_blocks() > 20, "{} blocks", r.num_blocks());
+        let scan = |from: Option<&str>| {
+            let from = from.map(|f| Value::Str(f.to_string()));
+            let mut out = Vec::new();
+            r.scan_entries(from.as_ref(), |k, id| {
+                match k {
+                    Value::Str(s) => out.push((s.clone(), id)),
+                    other => panic!("{other:?}"),
+                }
+                Ok(true)
+            })
+            .unwrap();
+            out
+        };
+        assert_eq!(scan(None), all);
+        for n in 0..602 {
+            let from = format!("k{n:04}");
+            let want: Vec<_> = all.iter().filter(|(k, _)| *k >= from).cloned().collect();
+            assert_eq!(scan(Some(&from)), want, "from {from}");
+        }
+        // `false` stops the scan.
+        let mut visited = 0;
+        r.scan_entries(None, |_, _| {
+            visited += 1;
+            Ok(visited < 3)
+        })
+        .unwrap();
+        assert_eq!(visited, 3);
+        let _ = std::fs::remove_file(&path);
     }
 
     // HIK-80: the ISAM footer is **plaintext even for an encrypted index** — the cipher covers

@@ -51,7 +51,7 @@ use graph_format::fulltext::bm25;
 use graph_format::fulltext::bm25::Bm25Params;
 use graph_format::fulltext::index::DocEntry;
 use graph_format::fulltext::query::parse_query;
-use graph_format::fulltext::search::{search, FulltextQuery, Hit};
+use graph_format::fulltext::search::{search_checked, FulltextQuery, Hit};
 use graph_format::fulltext::Analyzer;
 use graph_format::manifest::EntityKind;
 use std::collections::{HashMap, HashSet};
@@ -69,11 +69,14 @@ thread_local! {
     pub(crate) static DOC_READ_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Read a document record, counting the read under `cfg(test)`.
-fn read_doc(r: &graph_format::fulltext::index::FulltextReader, docid: u64) -> Result<DocEntry> {
+/// Read the document records of `hits`, counting the reads under `cfg(test)`.
+fn read_docs(
+    r: &graph_format::fulltext::index::FulltextReader,
+    hits: &[Hit],
+) -> Result<Vec<DocEntry>> {
     #[cfg(test)]
-    DOC_READ_COUNT.with(|c| c.set(c.get() + 1));
-    r.doc(docid)
+    DOC_READ_COUNT.with(|c| c.set(c.get() + hits.len() as u64));
+    r.docs(&hits.iter().map(|h| h.doc).collect::<Vec<_>>())
 }
 
 impl<'g, V: ReadView> Engine<'g, V> {
@@ -254,7 +257,7 @@ impl<'g, V: ReadView> Engine<'g, V> {
         edges: &HashMap<u64, (u64, u64, u32)>,
     ) -> Result<Vec<(u64, f64)>> {
         let mut out = Vec::new();
-        if q.terms.is_empty() || overlay.is_empty() {
+        if q.is_unscored() || overlay.is_empty() {
             return Ok(out);
         }
         // A node index selects its documents by label, an edge index by relationship
@@ -335,7 +338,15 @@ impl<'g, V: ReadView> Engine<'g, V> {
                 continue;
             }
             let mut score = 0.0f64;
-            for term in &q.terms {
+            // A wildcard stands for each of this document's own terms it matches, as the
+            // core arm expands it against the dictionary's. Sorted: the map's order would
+            // make the floating-point sum, and so the ranking, vary between runs.
+            let mut expanded: Vec<&String> = tfs
+                .keys()
+                .filter(|t| !q.terms.contains(t) && q.patterns.iter().any(|p| p.matches(t)))
+                .collect();
+            expanded.sort_unstable();
+            for term in q.terms.iter().chain(expanded) {
                 let Some(tf) = tfs.get(term) else { continue };
                 // The term's *core* document frequency — the reconciliation that keeps
                 // both arms on one scale. A term the core has never seen has `df = 0`,
@@ -471,8 +482,10 @@ impl<'g, V: ReadView> Engine<'g, V> {
                 // limit would otherwise have given to a live document, so asking for
                 // exactly `limit` here can return fewer than `limit` live results.
                 let want = limit.saturating_add(overlay.len());
-                for hit in search(r, &q, desc.avg_doc_len, params, want)? {
-                    let doc = read_doc(r, hit.doc)?;
+                let check = || self.check_deadline();
+                let hits = search_checked(r, &q, desc.avg_doc_len, params, want, &check)?;
+                let docs = read_docs(r, &hits)?;
+                for (hit, doc) in hits.into_iter().zip(docs) {
                     let entity = doc.entity;
                     if overlay.contains(&entity) || self.fulltext_dead(&doc, fc.relationships)? {
                         continue;

@@ -818,6 +818,7 @@ fn external_build_declares_fulltext_indexes() {
     let q = |term: &str| FulltextQuery {
         filters: Vec::new(),
         terms: vec![term.to_string()],
+        ..Default::default()
     };
     // "alice" is in Alice's `name`, and "engineer" in her `summary` — different fields of
     // the same document, which is what the multi-property declaration is for.
@@ -846,6 +847,7 @@ fn external_build_declares_fulltext_indexes() {
                 terms: vec!["g".to_string()],
             }]],
             terms: vec!["alice".to_string()],
+            ..Default::default()
         },
         node.avg_doc_len,
         Bm25Params::default(),
@@ -949,6 +951,7 @@ fn fulltext_is_identical_under_both_cluster_modes() {
             &FulltextQuery {
                 filters: Vec::new(),
                 terms: vec!["alice".into(), "baker".into()],
+                ..Default::default()
             },
             desc.avg_doc_len,
             Bm25Params::default(),

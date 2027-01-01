@@ -51,13 +51,15 @@
 //! *written* now because the format reserving the space is exactly what makes enabling
 //! skipping later a change to the reader alone, with no format bump and no rebuild.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
-use crate::blockfile::{BlockFileReader, BlockFileWriter};
+use crate::blockfile::{BlockFileReader, BlockFileWriter, RecordCursor};
 use crate::crypto::FileCipher;
+use crate::fulltext::search::TermPattern;
 use crate::ids::Value;
 use crate::isam::{write_isam_sorted, IsamReader};
 use crate::store::RandomReadAt;
@@ -574,6 +576,16 @@ impl FulltextReader {
         self.docs.total_records()
     }
 
+    /// A reader of this index's records for one query — see [`FulltextCursor`].
+    pub fn cursor(&self) -> FulltextCursor<'_> {
+        FulltextCursor {
+            index: self,
+            meta: RecordCursor::new(&self.meta),
+            post: RecordCursor::new(&self.post),
+            docs: RecordCursor::new(&self.docs),
+        }
+    }
+
     /// Every field entry for `term`, in field order. Empty when the term is absent, which
     /// is an ordinary answer and not an error.
     ///
@@ -581,17 +593,116 @@ impl FulltextReader {
     /// [`Analyzer`](super::Analyzer). Passing raw user text here is the mistake that
     /// makes a term silently unfindable.
     pub fn term_metas(&self, term: &str) -> Result<Vec<TermMeta>> {
-        let idxs = self.dict.lookup_eq(&Value::Str(term.to_string()))?;
-        let mut out = Vec::with_capacity(idxs.len());
-        for i in idxs {
-            out.push(self.term_meta(i)?);
+        self.cursor().metas(&self.meta_ids(term)?)
+    }
+
+    /// The term-meta records of `term`, one per field it occurs in, in field order.
+    pub fn meta_ids(&self, term: &str) -> Result<Vec<u64>> {
+        self.dict.lookup_eq(&Value::Str(term.to_string()))
+    }
+
+    /// Every indexed term that matches at least one of `patterns`, ascending, each once,
+    /// with its [`meta_ids`](Self::meta_ids).
+    ///
+    /// Prefixes alone are a seek into the sorted dictionary. A suffix or a substring has no
+    /// place in the sort order, so those read the whole dictionary — once, however many
+    /// patterns there are. That is the cost of the *vocabulary*, not of the postings: a
+    /// corpus repeats its words, so the dictionary is far smaller than the text.
+    ///
+    /// Nothing is capped. A pattern that matched more terms than some limit would answer
+    /// with part of the result and no sign of it, so a broad pattern is instead paid for,
+    /// and `check` (called at intervals) is where a caller enforces its deadline.
+    pub fn expand_terms(
+        &self,
+        patterns: &[TermPattern],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<BTreeMap<String, Vec<u64>>> {
+        /// Dictionary entries between two `check` calls.
+        const CHECK_EVERY: usize = 4096;
+        let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        let mut seen = 0usize;
+        // Scan from `from` while `keep_going` holds, collecting the terms that match.
+        let mut scan = |from: Option<&str>, patterns: &[TermPattern]| {
+            let start = from.map(|f| Value::Str(f.to_string()));
+            self.dict.scan_entries(start.as_ref(), |k, id| {
+                seen += 1;
+                if seen.is_multiple_of(CHECK_EVERY) {
+                    check()?;
+                }
+                let Value::Str(t) = k else {
+                    return Ok(true);
+                };
+                if patterns.iter().any(|p| p.matches(t)) {
+                    match out.get_mut(t) {
+                        Some(ids) if ids.contains(&id) => {}
+                        Some(ids) => ids.push(id),
+                        None => {
+                            out.insert(t.clone(), vec![id]);
+                        }
+                    }
+                } else if from.is_some() {
+                    return Ok(false); // past the prefix's run
+                }
+                Ok(true)
+            })
+        };
+        if patterns.iter().all(|p| matches!(p, TermPattern::Prefix(_))) {
+            for p in patterns {
+                if let TermPattern::Prefix(s) = p {
+                    scan(Some(s), std::slice::from_ref(p))?;
+                }
+            }
+        } else {
+            scan(None, patterns)?;
         }
         Ok(out)
     }
 
-    fn term_meta(&self, idx: u64) -> Result<TermMeta> {
-        let bytes = self.meta.read_record_global(idx)?;
-        let r = &mut bytes.as_slice();
+    /// Decode the `n`th chunk of a term's postings (`0 <= n < meta.chunk_count`).
+    pub fn chunk(&self, meta: &TermMeta, n: u64) -> Result<Chunk> {
+        self.cursor().chunk(meta, n)
+    }
+
+    /// The document at `docid`.
+    pub fn doc(&self, docid: u64) -> Result<DocEntry> {
+        self.cursor().doc(docid)
+    }
+
+    /// The documents at `docids`, in the order given. Reads them in docid order, so a page
+    /// of ranked hits costs the blocks it lands in rather than a block per hit.
+    pub fn docs(&self, docids: &[u64]) -> Result<Vec<DocEntry>> {
+        let mut order: Vec<usize> = (0..docids.len()).collect();
+        order.sort_unstable_by_key(|i| docids[*i]);
+        let mut cursor = self.cursor();
+        let mut out = vec![None; docids.len()];
+        for i in order {
+            out[i] = Some(cursor.doc(docids[i])?);
+        }
+        Ok(out.into_iter().flatten().collect())
+    }
+}
+
+/// One query's reads of an index, holding the last block of each file it touched.
+///
+/// A wildcard turns one query into thousands of small reads — a term's meta record, its
+/// postings, the lengths of its documents — that mostly sit side by side on disk. Reading
+/// them in ascending order through one cursor decompresses each block once.
+pub struct FulltextCursor<'a> {
+    index: &'a FulltextReader,
+    meta: RecordCursor<'a>,
+    post: RecordCursor<'a>,
+    docs: RecordCursor<'a>,
+}
+
+impl FulltextCursor<'_> {
+    /// The term-meta records `ids`, as [`FulltextReader::meta_ids`] returns them.
+    pub fn metas(&mut self, ids: &[u64]) -> Result<Vec<TermMeta>> {
+        ids.iter().map(|i| self.term_meta(*i)).collect()
+    }
+
+    fn term_meta(&mut self, idx: u64) -> Result<TermMeta> {
+        let mut bytes = self.meta.read(idx)?;
+        let r = &mut bytes;
         let field = read_uvarint(r)? as u32;
         let field_df = read_uvarint(r)?;
         let doc_df = read_uvarint(r)?;
@@ -624,15 +735,15 @@ impl FulltextReader {
     }
 
     /// Decode the `n`th chunk of a term's postings (`0 <= n < meta.chunk_count`).
-    pub fn chunk(&self, meta: &TermMeta, n: u64) -> Result<Chunk> {
+    pub fn chunk(&mut self, meta: &TermMeta, n: u64) -> Result<Chunk> {
         if n >= meta.chunk_count {
             bail!(
                 "chunk {n} out of range for a term with {} chunk(s)",
                 meta.chunk_count
             );
         }
-        let bytes = self.post.read_record_global(meta.first_chunk + n)?;
-        let r = &mut bytes.as_slice();
+        let mut bytes = self.post.read(meta.first_chunk + n)?;
+        let r = &mut bytes;
         let count = read_uvarint(r)? as usize;
         let mut docs = Vec::with_capacity(count);
         let mut prev = 0u64;
@@ -649,12 +760,12 @@ impl FulltextReader {
     }
 
     /// The document at `docid`.
-    pub fn doc(&self, docid: u64) -> Result<DocEntry> {
-        let bytes = self.docs.read_record_global(docid)?;
-        let r = &mut bytes.as_slice();
+    pub fn doc(&mut self, docid: u64) -> Result<DocEntry> {
+        let mut bytes = self.docs.read(docid)?;
+        let r = &mut bytes;
         let entity = read_uvarint(r)?;
         let len = read_uvarint(r)? as u32;
-        let endpoints = if self.edges {
+        let endpoints = if self.index.edges {
             let s = read_uvarint(r)?;
             let e = read_uvarint(r)?;
             let t = read_uvarint(r)? as u32;

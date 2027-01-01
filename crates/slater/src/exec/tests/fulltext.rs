@@ -139,6 +139,31 @@ fn fulltext_yield_where_filters_rows() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A `*` at either end of a word matches inside terms, case-insensitively.
+#[test]
+fn a_wildcard_matches_inside_terms() {
+    for (i, (pattern, want)) in [
+        ("*ONDO*", vec!["Alice", "Bob"]),
+        ("car*", vec!["Carol"]),
+        ("*ob", vec!["Bob"]),
+        ("*li* | par*", vec!["Alice", "Carol"]),
+        ("ondon*", vec![]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (root, res) = run_ft(
+            &format!("exec_ft_wild{i}"),
+            &format!(
+                "CALL db.idx.fulltext.queryNodes('Person', '({pattern})') \
+                 YIELD node RETURN node.name AS name ORDER BY name"
+            ),
+        );
+        assert_eq!(col0(&res), want, "{pattern}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// An absent term is an ordinary empty answer; a query naming an index the graph does not
 /// declare is an **error**, because answering "no results" would hide the misconfiguration.
 #[test]
@@ -198,11 +223,9 @@ fn unsupported_fulltext_syntax_is_refused_at_execution() {
     let ast =
         parser::parse("CALL db.idx.fulltext.queryNodes('Person', 'Alice*') YIELD node RETURN node")
             .unwrap();
-    let err = engine
-        .run(&ast)
-        .expect_err("bare/wildcard syntax must be refused");
+    let err = engine.run(&ast).expect_err("a bare term must be refused");
     let msg = format!("{err:#}");
-    assert!(msg.contains("phrases, wildcards"), "{msg}");
+    assert!(msg.contains("phrases, other wildcards"), "{msg}");
     assert!(
         msg.contains("queryNodes"),
         "the error should name the call: {msg}"
@@ -267,6 +290,34 @@ fn a_delta_born_node_is_searchable_before_consolidation() {
         ["Alice", "Bob", "Dave"],
         "the delta-born Londoner must be found alongside the core ones"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A wildcard reaches the delta too, and a document edited away from it stops matching.
+#[test]
+fn a_wildcard_searches_the_delta_as_well() {
+    let (root, res) = run_ft_delta(
+        "exec_ft_born_wild",
+        |mem| {
+            mem.upsert_node(
+                "Person",
+                "name",
+                Value::Str("Dave".into()),
+                None,
+                [("city".to_string(), Value::Str("Londonderry".into()))],
+            );
+            mem.upsert_node(
+                "Person",
+                "name",
+                Value::Str("Bob".into()),
+                Some(1),
+                [("city".to_string(), Value::Str("Paris".into()))],
+            );
+        },
+        "CALL db.idx.fulltext.queryNodes('Person', '(*ondon*)') \
+             YIELD node RETURN node.name AS name ORDER BY name",
+    );
+    assert_eq!(col0(&res), ["Alice", "Dave"]);
     let _ = std::fs::remove_dir_all(&root);
 }
 

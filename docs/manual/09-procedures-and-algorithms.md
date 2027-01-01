@@ -186,8 +186,9 @@ Three things to know:
   (default 10 000); use `LIMIT` to take fewer.
 - **The query language is small on purpose:** `(@field:"value"|"value") (term |
   term)`. The filter half is required and contributes nothing to the score; the
-  term half is a disjunction and is what scores. Phrases, wildcards, negation and
-  ranges are **not** supported and are refused with an error rather than silently
+  term half is a disjunction and is what scores. A term may be a wildcard: `word*`,
+  `*word` or `*word*` (see [below](#wildcards)). Phrases, other wildcards, negation
+  and ranges are **not** supported and are refused with an error rather than silently
   matching nothing. A field filter's value is matched by its terms, not as an exact
   phrase, so treat it as a narrowing filter rather than an equality predicate.
 
@@ -223,6 +224,28 @@ returns less than it should.
 - **There is no stemming.** `running` does not match `runs`. That is a recall limit rather
   than a defect, and the format reserves a field for a stemmer so adding one later is not
   a rebuild of the format.
+
+### Wildcards
+
+A `*` at the start or end of a word in the term half matches inside terms:
+
+```cypher
+CALL db.idx.fulltext.queryNodes('Entity', '(*mab* | alpha*)')
+  YIELD node, score
+  RETURN node.name, score ORDER BY score DESC LIMIT 10;
+```
+
+- `word*` is a seek into the sorted term dictionary. `*word` and `*word*` read the whole
+  dictionary once, so they cost the size of the vocabulary rather than of the text. All
+  three then read the postings of every term they match, so a very short pattern is the
+  expensive kind. The query timeout applies throughout.
+- The number of terms a wildcard stands for is **not capped**, so nothing is left out
+  silently. `fulltext.maxHits` still bounds the rows returned.
+- It matches within one term. `*non-small*` is refused, because `-` separates terms; to
+  find text containing a phrase, search for its longest word and filter the hits:
+  `… YIELD node WHERE toLower(node.name) CONTAINS 'non-small cell'`.
+- Stop words do not affect it: `the*` finds `therapy`, though not `the` itself when that
+  is a stop word.
 
 ### What `score` means
 
