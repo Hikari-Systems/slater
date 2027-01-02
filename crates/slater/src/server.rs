@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -454,6 +454,22 @@ pub fn kill_live_builders() {
             let _ = c.wait();
         }
     }
+}
+
+/// Take one of the server's shared locks, also after a thread panicked while holding it:
+/// failing instead would turn that one panic into a failure of every later query, until a
+/// restart.
+///
+/// For state that a panic can't leave half-changed, and that is all there is here: each write
+/// section is one step. A graph's slot gets a new `Arc`, a selection or a dialect is one insert
+/// into one map. State that takes several steps to change needs a repair first.
+fn read_lock<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// See [`read_lock`].
+fn write_lock<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Register `child` so shutdown can reach it, returning the shared handle the wait loop

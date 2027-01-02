@@ -27,7 +27,7 @@
 //! the same answer, just slower.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -56,6 +56,8 @@ pub enum DegreeResidency {
     Pinned,
 }
 
+type Slots = Vec<Option<Arc<DegreeChunk>>>;
+
 /// One direction's lazily-faulted chunks. Slots are `None` until touched. Recency is tracked
 /// CLOCK-style: the hot lookup path only sets a cheap per-chunk `referenced` bit, while
 /// `last_used` is stamped on fault and re-stamped by the idle sweep (and consulted, coldest
@@ -64,7 +66,7 @@ pub enum DegreeResidency {
 struct Half {
     /// `slots[c]` is chunk `c`'s decoded degrees (compact [`DegreeChunk`]), or `None` if
     /// not resident.
-    slots: RwLock<Vec<Option<Arc<DegreeChunk>>>>,
+    slots: RwLock<Slots>,
     /// Per-chunk last-refresh, nanos since `DegreeColumn::created`. Stamped when a chunk is
     /// faulted in and re-stamped by the idle sweep for any chunk touched since the last sweep;
     /// it is *not* written on the hot lookup path (that recency lives in `referenced`). Parallel
@@ -142,6 +144,18 @@ fn debit_resident(counter: &AtomicUsize, bytes: usize) {
     );
 }
 
+/// Take a half's slots, also after a thread panicked while holding them. A panic can't leave
+/// them half-changed: a slot is filled or emptied in one step, and the byte counter moves right
+/// next to it, with nothing in between that can fail.
+fn read_slots(half: &Half) -> RwLockReadGuard<'_, Slots> {
+    half.slots.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// See [`read_slots`].
+fn write_slots(half: &Half) -> RwLockWriteGuard<'_, Slots> {
+    half.slots.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl DegreeColumn {
     /// Open the column over an already-opened `node_degrees.blk` reader. Validates the record
     /// count up-front (same fail-fast as the eager `read_node_degrees`) so a malformed column
@@ -194,7 +208,7 @@ impl DegreeColumn {
                 )?);
                 self.resident_bytes
                     .fetch_add(decoded.resident_bytes(), Ordering::Relaxed);
-                half.slots.write().unwrap()[chunk] = Some(decoded);
+                write_slots(half)[chunk] = Some(decoded);
             }
         }
         Ok(())
@@ -235,7 +249,7 @@ impl DegreeColumn {
     /// write lock is held only to store (a concurrent winner is kept, our copy discarded). After
     /// a fault actually stores a new chunk, the budget is re-enforced (pressure eviction).
     fn chunk(&self, half: &Half, outgoing: bool, c: usize) -> Option<Arc<DegreeChunk>> {
-        if let Some(hit) = half.slots.read().unwrap()[c].clone() {
+        if let Some(hit) = read_slots(half)[c].clone() {
             return Some(hit);
         }
         let decoded = match read_degree_chunk(&self.reader, self.per_half, outgoing, c) {
@@ -246,7 +260,7 @@ impl DegreeColumn {
             }
         };
         {
-            let mut slots = half.slots.write().unwrap();
+            let mut slots = write_slots(half);
             // Double-check: another thread may have faulted this chunk while we decoded. If so,
             // keep the winner and discard our copy — and skip budget enforcement (the winner's
             // own fault already enforced it).
@@ -285,7 +299,7 @@ impl DegreeColumn {
         let ttl_nanos = ttl.as_nanos() as u64;
         let mut freed = 0;
         for half in [&self.out, &self.in_] {
-            let mut slots = half.slots.write().unwrap();
+            let mut slots = write_slots(half);
             for (c, slot) in slots.iter_mut().enumerate() {
                 if slot.is_none() {
                     continue;
@@ -336,7 +350,7 @@ impl DegreeColumn {
         let mut cands: Vec<(u64, bool, usize)> = Vec::new();
         for outgoing in [true, false] {
             let half = if outgoing { &self.out } else { &self.in_ };
-            let slots = half.slots.read().unwrap();
+            let slots = read_slots(half);
             for (c, slot) in slots.iter().enumerate() {
                 if slot.is_none() || (outgoing == protect_outgoing && c == protect_chunk) {
                     continue;
@@ -381,7 +395,7 @@ impl DegreeColumn {
     /// Re-checks the slot (the enforce-budget candidate snapshot is taken off-lock, so a
     /// concurrent fault/evict may have changed it) and is a no-op if the slot is already empty.
     fn evict_chunk(&self, half: &Half, c: usize) {
-        let mut slots = half.slots.write().unwrap();
+        let mut slots = write_slots(half);
         if let Some(chunk) = slots[c].take() {
             debit_resident(&self.resident_bytes, chunk.resident_bytes());
         }
@@ -396,14 +410,7 @@ impl DegreeColumn {
     pub fn resident_chunks(&self) -> usize {
         [&self.out, &self.in_]
             .iter()
-            .map(|h| {
-                h.slots
-                    .read()
-                    .unwrap()
-                    .iter()
-                    .filter(|s| s.is_some())
-                    .count()
-            })
+            .map(|h| read_slots(h).iter().filter(|s| s.is_some()).count())
             .sum()
     }
 
@@ -455,6 +462,33 @@ mod tests {
         // Out of range ⇒ None (matches the eager `.get()`), no fault.
         assert_eq!(col.out_degree(n as u64), None);
         assert_eq!(col.in_degree((n + 1000) as u64), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Reads, a fault that evicts, and the idle sweep all still work, and the bytes still add up.
+    #[test]
+    fn a_poisoned_slot_lock_does_not_stop_serving() {
+        let n = 3 * DEGREES_PER_RECORD;
+        let (path, out, inn) = build(n);
+        let reader = BlockFileReader::open(&path).unwrap();
+        // One byte: every fault evicts whatever else is resident.
+        let col = DegreeColumn::open(reader, n, DegreeResidency::Lazy, 1).unwrap();
+        for half in [&col.out, &col.in_] {
+            let poisoner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = half.slots.write().unwrap();
+                panic!("deliberate fault holding the slots");
+            }));
+            assert!(poisoner.is_err() && half.slots.is_poisoned());
+        }
+        for id in [0, DEGREES_PER_RECORD, 2 * DEGREES_PER_RECORD] {
+            assert_eq!(col.out_degree(id as u64), Some(out[id]));
+            assert_eq!(col.in_degree(id as u64), Some(inn[id]));
+        }
+        assert_eq!(col.resident_chunks(), 1);
+        let later = Instant::now() + Duration::from_secs(60);
+        col.evict_expired(later, Duration::ZERO); // clears the reference bit
+        col.evict_expired(later + Duration::from_secs(60), Duration::ZERO);
+        assert_eq!((col.resident_chunks(), col.resident_bytes()), (0, 0));
         let _ = std::fs::remove_file(&path);
     }
 

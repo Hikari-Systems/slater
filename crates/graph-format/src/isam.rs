@@ -29,6 +29,7 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use crate::codec;
 use crate::crypto::{BlockAad, BlockCipher, FileCipher, HEADER_ORDINAL, NONCE_LEN};
 use crate::ids::Value;
+use crate::locks::{self, Repair};
 use crate::store::fs::FileObject;
 use crate::store::RandomReadAt;
 use crate::wire::{
@@ -325,6 +326,17 @@ struct ShardInner {
     budget: usize,
 }
 
+/// A panic can stop an insert or an eviction between the map, the ring and the byte count, so a
+/// poisoned shard is emptied: its blocks are read again from the file.
+impl Repair for ShardInner {
+    fn repair(&mut self) {
+        self.map.clear();
+        self.ring.clear();
+        self.hand = 0;
+        self.bytes = 0;
+    }
+}
+
 impl ShardInner {
     /// Sweep the hand until the shard is back within budget, evicting the first entry
     /// found with a clear `referenced` bit and clearing (reprieving) set bits on the
@@ -534,7 +546,7 @@ impl DecodedBlockCache {
     ) -> Result<DecodedBlock> {
         let key = (sub, block);
         let shard = self.shard(&key);
-        if let Some(entry) = shard.inner.read().unwrap().map.get(&key) {
+        if let Some(entry) = locks::read(&shard.inner).map.get(&key) {
             entry.referenced.store(true, AtomicOrdering::Relaxed);
             let value = entry.value.clone();
             shard.hits.fetch_add(1, AtomicOrdering::Relaxed);
@@ -543,7 +555,7 @@ impl DecodedBlockCache {
         shard.misses.fetch_add(1, AtomicOrdering::Relaxed);
         let value: DecodedBlock = Arc::new(load()?);
         let bytes = decoded_bytes(&value);
-        let (canonical, evicted) = shard.inner.write().unwrap().insert(key, value, bytes);
+        let (canonical, evicted) = locks::write(&shard.inner).insert(key, value, bytes);
         if evicted > 0 {
             shard.evictions.fetch_add(evicted, AtomicOrdering::Relaxed);
         }
@@ -571,7 +583,7 @@ impl DecodedBlockCache {
     pub fn len(&self) -> usize {
         self.shards
             .iter()
-            .map(|s| s.inner.read().unwrap().map.len())
+            .map(|s| locks::read(&s.inner).map.len())
             .sum()
     }
 
@@ -586,7 +598,7 @@ impl DecodedBlockCache {
     pub fn bytes(&self) -> usize {
         self.shards
             .iter()
-            .map(|s| s.inner.read().unwrap().bytes)
+            .map(|s| locks::read(&s.inner).bytes)
             .sum()
     }
 }
@@ -1045,6 +1057,47 @@ impl IsamReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The panic comes at the worst point: the key is in the ring but not in the map, which
+    /// the next eviction would trip over.
+    #[test]
+    fn a_poisoned_shard_is_emptied_and_keeps_serving() {
+        let one = decoded_bytes(&[(Value::Int(0), 0)]);
+        let cache = DecodedBlockCache::with_shards(one * 2, 1);
+        let get = |block, id| {
+            let value = cache.get_or_load(0, block, || Ok(vec![(Value::Int(0), id)]));
+            value.unwrap()[0].1
+        };
+        let poison = || {
+            locks::poison(|| {
+                let mut inner = cache.shards[0].inner.write().unwrap();
+                inner.ring.insert(0, (0, 99));
+                inner.bytes += one;
+                panic!("deliberate fault in a critical section");
+            });
+            assert!(cache.shards[0].inner.is_poisoned());
+        };
+        assert_eq!(get(1, 1), 1);
+
+        poison();
+        assert_eq!(
+            get(1, 2),
+            2,
+            "the shard was emptied, so the block is loaded again"
+        );
+        assert_eq!(get(1, 3), 2, "and cached again");
+        for block in 2..10 {
+            get(block, 0);
+        }
+        assert_eq!(
+            (cache.len(), cache.bytes()),
+            (2, one * 2),
+            "the budget still holds"
+        );
+
+        poison();
+        assert_eq!((cache.len(), cache.bytes()), (0, 0));
+    }
 
     #[test]
     fn decoded_bytes_counts_str_key_heap() {

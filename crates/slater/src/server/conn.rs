@@ -9,28 +9,22 @@ use super::*;
 impl ConnCtx {
     /// The graph `user` last selected via `USE`, if any.
     pub(crate) fn current_selection(&self, user: &str) -> Option<String> {
-        self.use_selection.read().unwrap().get(user).cloned()
+        read_lock(&self.use_selection).get(user).cloned()
     }
 
     /// Record `user`'s `USE <graph>` selection for subsequent db-less queries.
     pub(crate) fn set_selection(&self, user: &str, graph: &str) {
-        self.use_selection
-            .write()
-            .unwrap()
-            .insert(user.to_string(), graph.to_string());
+        write_lock(&self.use_selection).insert(user.to_string(), graph.to_string());
     }
 
     /// Has `user` issued a Memgraph-dialect statement on any connection?
     pub(crate) fn is_memgraph(&self, user: &str) -> bool {
-        self.memgraph_users.read().unwrap().contains(user)
+        read_lock(&self.memgraph_users).contains(user)
     }
 
     /// Flag `user` as a Memgraph-dialect client (idempotent).
     pub(crate) fn mark_memgraph(&self, user: &str) {
-        self.memgraph_users
-            .write()
-            .unwrap()
-            .insert(user.to_string());
+        write_lock(&self.memgraph_users).insert(user.to_string());
     }
 }
 

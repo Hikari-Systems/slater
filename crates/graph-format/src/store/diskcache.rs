@@ -58,7 +58,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,7 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 
 use super::{ObjectStore, RandomReadAt};
 use crate::iostats;
+use crate::locks::{self, Repair};
 
 /// Cache-file magic (`S`later `D`isk `C`ache, format v1).
 const MAGIC: &[u8; 4] = b"SDC1";
@@ -181,10 +182,24 @@ enum Req {
 struct Lru {
     tick: u64,
     total_bytes: u64,
-    /// name → (on-disk size, recency tick).
+    /// name → (on-disk size, recency tick). What the other fields are rebuilt from after a
+    /// panic (see [`Repair`]), so a change that keeps a name never takes it out of here.
     entries: HashMap<String, (u64, u64)>,
     /// recency tick → name (ordered, so the front is the coldest entry).
     order: BTreeMap<u64, String>,
+}
+
+/// Rebuilt from `entries`, never emptied: the files are still on disk, and a file the index
+/// doesn't know is one nothing will ever evict.
+impl Repair for Lru {
+    fn repair(&mut self) {
+        self.total_bytes = self.entries.values().map(|(size, _)| size).sum();
+        self.order = self
+            .entries
+            .iter()
+            .map(|(name, (_, tick))| (*tick, name.clone()))
+            .collect();
+    }
 }
 
 impl Lru {
@@ -205,13 +220,12 @@ impl Lru {
 
     /// Insert (or replace) `name` with `size`, accounting the byte delta.
     fn insert(&mut self, name: &str, size: u64) {
-        if let Some((old_size, old_tick)) = self.entries.remove(name) {
+        let t = self.next_tick();
+        if let Some((old_size, old_tick)) = self.entries.insert(name.to_string(), (size, t)) {
             self.order.remove(&old_tick);
             self.total_bytes -= old_size;
         }
-        let t = self.next_tick();
         self.order.insert(t, name.to_string());
-        self.entries.insert(name.to_string(), (size, t));
         self.total_bytes += size;
     }
 
@@ -225,8 +239,7 @@ impl Lru {
 
     /// Pop the coldest entry (lowest tick). Returns its name.
     fn pop_coldest(&mut self) -> Option<String> {
-        let (&tick, _) = self.order.iter().next()?;
-        let name = self.order.remove(&tick).unwrap();
+        let (_, name) = self.order.pop_first()?;
         if let Some((size, _)) = self.entries.remove(&name) {
             self.total_bytes -= size;
         }
@@ -318,7 +331,7 @@ impl DiskCache {
     /// The cache's size and write outcomes since it was opened.
     pub fn stats(&self) -> DiskCacheStats {
         DiskCacheStats {
-            bytes: self.index.lock().unwrap().total_bytes,
+            bytes: locks::lock(&self.index).total_bytes,
             budget_bytes: self.budget_bytes,
             written: self.writes.written.load(Ordering::Relaxed),
             failed: self.writes.failed.load(Ordering::Relaxed),
@@ -334,7 +347,7 @@ impl DiskCache {
         let name = cache_name(key, offset, len);
         // Touch under the lock; read the file off-lock.
         {
-            let mut idx = self.index.lock().unwrap();
+            let mut idx = locks::lock(&self.index);
             idx.touch(&name)?;
         }
         let path = self.file_path(&name);
@@ -347,7 +360,7 @@ impl DiskCache {
                 // Corrupt, truncated, or vanished file (e.g. evicted between the
                 // touch and the read). Drop the index entry and ask the writer to
                 // delete the file; report a miss so the caller refetches.
-                self.index.lock().unwrap().remove(&name);
+                locks::lock(&self.index).remove(&name);
                 let _ = self.writer_tx.try_send(Req::Delete { name });
                 None
             }
@@ -432,7 +445,13 @@ impl Drop for DiskCache {
         // Ask the writer to finish what's queued and stop, then join it so no
         // disk I/O outlives the cache.
         let _ = self.writer_tx.send(Req::Shutdown);
-        if let Some(h) = self.writer.lock().unwrap().take() {
+        // Only ever taken from, in one step, so there is nothing to repair; and a panic in a
+        // drop that runs during another one would abort the process.
+        let writer = self
+            .writer
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(h) = writer.take() {
             let _ = h.join();
         }
     }
@@ -670,7 +689,7 @@ fn writer_loop(
                 match write_file(&dir, &name, &encoded, tmp_seq) {
                     Ok(()) => {
                         writes.written.fetch_add(1, Ordering::Relaxed);
-                        let mut idx = index.lock().unwrap();
+                        let mut idx = locks::lock(&index);
                         idx.insert(&name, encoded.len() as u64);
                         // Trim the coldest entries until we're back under budget.
                         while idx.total_bytes > budget_bytes {
@@ -897,6 +916,53 @@ mod tests {
     /// above anything they queue (they `put_async` + `flush` a block at a time),
     /// so shedding never perturbs what they actually assert.
     const TEST_QUEUE_BUDGET: u64 = 64 << 20;
+
+    /// After a panic halfway through an eviction, reads, writes and self-heal still work, and the
+    /// index still accounts for every file: one it lost would never be deleted.
+    #[test]
+    fn a_poisoned_index_is_rebuilt_and_keeps_serving() {
+        let dir = tempdir::Guard::new();
+        let block = |i: u64| vec![i as u8; 100];
+        let one = encode("k", 0, &block(0)).len() as u64;
+        let cache = DiskCache::open(dir.path(), one * 3, TEST_QUEUE_BUDGET).unwrap();
+        let put = |i| {
+            cache.put_async("k", i, &block(i));
+            cache.flush();
+        };
+        let poison = || {
+            locks::poison(|| {
+                let mut index = cache.index.lock().unwrap();
+                index.order.pop_first();
+                index.total_bytes -= one;
+                panic!("deliberate fault in a critical section");
+            });
+            assert!(cache.index.is_poisoned());
+        };
+        (0..3).for_each(put);
+
+        poison();
+        assert_eq!(cache.get("k", 0, 100), Some(block(0)), "still a hit");
+        poison();
+        assert_eq!(cache.stats().bytes, one * 3);
+        poison();
+        put(3); // on the writer thread
+        assert_eq!(
+            cache.stats().bytes,
+            one * 3,
+            "over budget, so one was evicted"
+        );
+        assert_eq!(
+            cache.get("k", 1, 100),
+            None,
+            "the coldest one, since 0 was read"
+        );
+        assert_eq!(cache.get("k", 3, 100), Some(block(3)));
+
+        // A file that vanished is dropped from the index.
+        fs::remove_file(cache.file_path(&cache_name("k", 2, 100))).unwrap();
+        assert_eq!(cache.get("k", 2, 100), None);
+        assert_eq!(cache.stats().bytes, one * 2);
+    }
 
     /// Park the writer thread indefinitely, and return the handle that unparks it
     /// on drop.

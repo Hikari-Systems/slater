@@ -19,7 +19,8 @@ rules:
     severity: ERROR
     message: >-
       After one panic under this lock, unwrap fails for every later query or login until a restart. Take it through the
-      helpers (read_pool and write_pool, read_state and write_state) that recover from the poison flag.
+      helper in this file that recovers from the poison flag. If a panic can leave the data half-changed, repair it
+      first (graph-format's locks.rs) or return an error.
     patterns:
       - pattern-either:
           - pattern: $L.read().unwrap()
@@ -31,7 +32,16 @@ rules:
       - pattern-not-inside:
           pattern-regex: '(?ms)^#\[cfg\((?:all\(|any\()?test\b[^\n]*\]\s*(?:#\[[^\n]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{.*?^\}'
     paths:
-      include: ["server.rs", "/crates/slater/src/cache.rs", "/crates/slater/src/acl.rs", "/crates/slater/src/rwindex.rs"]
+      include: ["server.rs", "/crates/slater/src/", "/crates/graph-format/src/"]
+      # Not serving: the in-memory store is for tests, and the others belong to a job that writes files, where stopping
+      # is right.
+      exclude:
+        - "*tests.rs"
+        - "/crates/slater/src/server/tests/"
+        - "/crates/graph-format/src/store/mem.rs"
+        - "/crates/graph-format/src/blockfile.rs"
+        - "/crates/graph-format/src/extsort.rs"
+        - "/crates/graph-format/src/membudget.rs"
 
   - id: cache-size-can-wrap
     languages: [rust]

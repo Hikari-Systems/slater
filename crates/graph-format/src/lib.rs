@@ -72,6 +72,7 @@ pub mod ids;
 pub mod integrity;
 pub mod iostats;
 pub mod isam;
+mod locks;
 pub mod manifest;
 pub mod membudget;
 pub mod nodedegree;

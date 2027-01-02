@@ -651,7 +651,8 @@ pub(crate) struct PerIpGuard {
 
 impl Drop for PerIpGuard {
     fn drop(&mut self) {
-        let mut map = self.map.lock().unwrap();
+        // Each change is to one count, in one step, so a panic can't leave it half-made.
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(count) = map.get_mut(&self.key) {
             *count -= 1;
             if *count == 0 {
@@ -670,7 +671,7 @@ pub(crate) fn try_acquire_per_ip(
 ) -> Option<PerIpGuard> {
     // Only called when `max > 0`, so a fresh (count 0) entry is always admitted and
     // never left behind on the rejection path.
-    let mut guard = map.lock().unwrap();
+    let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
     let count = guard.entry(key).or_insert(0);
     if *count >= max {
         return None;

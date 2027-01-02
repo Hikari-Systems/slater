@@ -104,6 +104,16 @@ blocking-pool thread is reused, while the `accept()` loop is a separate task. A 
 panic therefore drops a **single connection**, never the server. Combined with the fuzz
 harness below, the residual risk from the remaining `unwrap()`/`expect()` sites is bounded.
 
+That holds only if the panic doesn't outlive its query, and a lock it was holding stays
+poisoned. So the serving path never unwraps a lock (an Opengrep rule checks it):
+
+| Lock | After a panic |
+|---|---|
+| A graph's served generation, `USE` selections, client dialects, per-IP connection counts | Used as it is: each change is one step |
+| Degree column slots | Used as it is: a slot and the byte counter change together, with nothing between that can fail |
+| Block cache, decoded ISAM block cache | The shard is emptied, and its blocks are read again |
+| Disk cache index | Rebuilt from its list of files, so none is left on disk unaccounted for |
+
 ## Fuzzing & CI
 
 A cargo-fuzz harness (`fuzz/`) carries three targets — the Cypher parser, the PackStream

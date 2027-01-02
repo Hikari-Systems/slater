@@ -163,7 +163,7 @@ impl Graphs {
         // writers, so a borrow of `self.master_key` cannot be held across it.
         let master_key = self.master_key.clone();
         for (name, slot) in &self.graphs {
-            let gen = slot.read().unwrap().clone();
+            let gen = read_lock(slot).clone();
             let dir = base.join(name);
             let writer = DeltaWriter::open_with_cache(
                 &dir,
@@ -288,7 +288,7 @@ impl Graphs {
     /// hot-reload would otherwise adopt a tampered ACL unverified.
     pub fn acl_digest_acceptable(&self, digest: &str) -> bool {
         self.graphs.values().all(|slot| {
-            match slot.read().unwrap().manifest().acl_blake3.as_deref() {
+            match read_lock(slot).manifest().acl_blake3.as_deref() {
                 // nosemgrep: non-constant-time-secret-compare -- a file's BLAKE3 digest, not a secret
                 Some(stamp) => stamp == digest,
                 None => true,
@@ -302,7 +302,7 @@ impl Graphs {
     pub fn verify_manifest_policy(&self) -> Result<()> {
         let live = self.live_acl_digest()?;
         for (name, slot) in &self.graphs {
-            let gen = slot.read().unwrap().clone();
+            let gen = read_lock(slot).clone();
             self.check_manifest_policy(name, gen.manifest(), live.as_deref())?;
         }
         Ok(())
@@ -312,9 +312,7 @@ impl Graphs {
     /// its whole life, so a concurrent swap (which only replaces the slot's `Arc`)
     /// never changes the generation a running query sees.
     pub(crate) fn get(&self, name: &str) -> Option<Arc<Generation>> {
-        self.graphs
-            .get(name)
-            .map(|slot| slot.read().unwrap().clone())
+        self.graphs.get(name).map(|slot| read_lock(slot).clone())
     }
 
     /// Every live generation — used to pin resident PQ codes into the
@@ -322,7 +320,7 @@ impl Graphs {
     pub(crate) fn current_generations(&self) -> Vec<Arc<Generation>> {
         self.graphs
             .values()
-            .map(|slot| slot.read().unwrap().clone())
+            .map(|slot| read_lock(slot).clone())
             .collect()
     }
 
@@ -399,12 +397,8 @@ impl Graphs {
     ) -> Result<Option<GenId>> {
         if let Some(writer) = self.writer(name) {
             let live = self
-                .graphs
                 .get(name)
-                .ok_or_else(|| anyhow!("graph '{name}' is not served"))?
-                .read()
-                .unwrap()
-                .clone();
+                .ok_or_else(|| anyhow!("graph '{name}' is not served"))?;
             let on_disk = Generation::current_uuid_in(self.store.as_ref(), name)?;
             let pending = writer.delta_entity_count();
             // A consolidation in flight is the one case where swapping out from under a
@@ -440,7 +434,7 @@ impl Graphs {
             .graphs
             .get(name)
             .ok_or_else(|| anyhow!("graph '{name}' is not served"))?;
-        let live = slot.read().unwrap().clone();
+        let live = read_lock(slot).clone();
         let on_disk = Generation::current_uuid_in(self.store.as_ref(), name)?;
         if on_disk == live.uuid().0 {
             return Ok(None);
@@ -475,7 +469,7 @@ impl Graphs {
         }
         // Sealed segment indexes (HIK-113): pin the new generation's before the swap.
         pin_segment_pqs(new_gen.as_ref(), vector_cache);
-        *slot.write().unwrap() = new_gen.clone();
+        *write_lock(slot) = new_gen.clone();
         // Free the retired generation's whole resident set — pinned PQ codes *and*
         // lazily-built brute-force matrices — so it does not linger past the swap.
         vector_cache.unpin_generation(live.uuid());

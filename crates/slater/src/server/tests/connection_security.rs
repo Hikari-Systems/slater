@@ -50,6 +50,73 @@ fn try_acquire_per_ip_caps_and_releases() {
     );
 }
 
+/// One panic under each lock a query takes in the server, then a login, a `USE`, queries, a
+/// connection slot and a generation swap: all still work.
+#[tokio::test]
+async fn poisoned_locks_do_not_stop_the_server() {
+    let (root, ctx) = build_ctx("poisoned_locks");
+    let poison = |hold: &dyn Fn()| {
+        let hold = std::panic::AssertUnwindSafe(hold);
+        assert!(std::panic::catch_unwind(hold).is_err());
+    };
+    let slot = &ctx.graphs.graphs["people"];
+    poison(&|| {
+        let _guard = slot.write().unwrap();
+        panic!("deliberate fault holding a graph's slot");
+    });
+    poison(&|| {
+        let _guard = ctx.use_selection.write().unwrap();
+        panic!("deliberate fault holding the selections");
+    });
+    poison(&|| {
+        let _guard = ctx.memgraph_users.write().unwrap();
+        panic!("deliberate fault holding the dialects");
+    });
+    poison(&|| {
+        let _guard = ctx.per_ip.lock().unwrap();
+        panic!("deliberate fault holding the connection counts");
+    });
+    assert!(slot.is_poisoned() && ctx.use_selection.is_poisoned());
+    assert!(ctx.memgraph_users.is_poisoned() && ctx.per_ip.is_poisoned());
+
+    let addr = spawn_server(ctx.clone()).await;
+    let mut c = Client::connect(addr).await;
+    for msg in [
+        Client::hello(),
+        Client::logon("reporting", "pw"),
+        Client::run_no_db("USE people"),
+    ] {
+        c.send(msg).await;
+        assert_eq!(c.recv().await.0, message::tag::SUCCESS);
+    }
+    c.send(Client::pull_all()).await;
+    while c.recv().await.0 == message::tag::RECORD {}
+    for query in [
+        "MATCH (n) RETURN count(n) AS n",
+        "SHOW STORAGE INFO",
+        "SHOW DATABASES",
+    ] {
+        c.send(Client::run_no_db(query)).await;
+        assert_eq!(c.recv().await.0, message::tag::SUCCESS, "{query}");
+        c.send(Client::pull_all()).await;
+        assert_eq!(c.recv().await.0, message::tag::RECORD, "{query}");
+        while c.recv().await.0 == message::tag::RECORD {}
+    }
+
+    let localhost = std::net::Ipv4Addr::LOCALHOST.into();
+    let held = try_acquire_per_ip(&ctx.per_ip, localhost, 1).expect("the slot is free");
+    assert!(try_acquire_per_ip(&ctx.per_ip, localhost, 1).is_none());
+    drop(held);
+    assert!(try_acquire_per_ip(&ctx.per_ip, localhost, 1).is_some());
+
+    assert!(ctx.graphs.acl_digest_acceptable("anything"));
+    ctx.graphs.verify_manifest_policy().unwrap();
+    let published = publish_copy_as_new_generation(&root, "people", None);
+    let swapped = guard_swap(&ctx.graphs, "people", &ctx.vector_cache).unwrap();
+    assert_eq!(swapped.map(|id| id.0), Some(published));
+    assert_eq!(ctx.graphs.get("people").unwrap().uuid().0, published);
+}
+
 #[tokio::test]
 async fn framed_enforces_the_body_cap_and_a_larger_cap_admits_the_same_message() {
     use tokio::io::duplex;

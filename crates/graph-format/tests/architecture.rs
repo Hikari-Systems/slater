@@ -75,12 +75,13 @@ macro_rules! text_only_in {
     };
 }
 
-const PRIMITIVES: [&str; 6] = [
+const PRIMITIVES: [&str; 7] = [
     "crates/graph-format/src/wire.rs",
     "crates/graph-format/src/ids.rs",
     "crates/graph-format/src/codec.rs",
     "crates/graph-format/src/integrity.rs",
     "crates/graph-format/src/iostats.rs",
+    "crates/graph-format/src/locks.rs",
     "crates/graph-format/src/membudget.rs",
 ];
 
@@ -105,7 +106,7 @@ mod layering {
             "crates/graph-format/src/store/**",
         ] {
             never_imports!(p => pattern("crates/graph-format/src/**")
-                .except_all(["crates/graph-format/src/lib.rs", "crates/graph-format/src/store.rs", "crates/graph-format/src/store/**", "crates/graph-format/src/integrity.rs", "crates/graph-format/src/iostats.rs"]));
+                .except_all(["crates/graph-format/src/lib.rs", "crates/graph-format/src/store.rs", "crates/graph-format/src/store/**", "crates/graph-format/src/integrity.rs", "crates/graph-format/src/iostats.rs", "crates/graph-format/src/locks.rs"]));
         }
     }
 
