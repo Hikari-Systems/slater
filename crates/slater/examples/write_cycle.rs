@@ -46,13 +46,14 @@ impl Conn {
     }
 }
 
-fn ints(c: &mut BoltClient, g: &str, q: &str) -> Vec<i64> {
+fn ints(c: &mut BoltClient, g: &str, q: &str) -> std::io::Result<Vec<i64>> {
     let (_c, rows) = c
         .run_pull(q, Some(g))
-        .unwrap_or_else(|e| panic!("query failed: {q}\n  {e}"));
-    rows.iter()
+        .map_err(|e| std::io::Error::other(format!("query failed: {q}\n  {e}")))?;
+    Ok(rows
+        .iter()
         .filter_map(|r| r.first().and_then(|v| v.as_int()))
-        .collect()
+        .collect())
 }
 
 /// Whole-graph `count(*)` as a **non-fatal, timed** probe. Runs on its own short-lived
@@ -86,33 +87,40 @@ fn count_all(conn: &Conn, g: &str, label: &str) {
     }
 }
 /// Bounded, index-served count of just the delta-born range (cheap even with a delta).
-fn born_count(c: &mut BoltClient, g: &str, base: i64) -> i64 {
-    ints(
+fn born_count(c: &mut BoltClient, g: &str, base: i64) -> std::io::Result<i64> {
+    let counts = ints(
         c,
         g,
         &format!("MATCH (n:Entity) WHERE n.wikidata_id >= {base} RETURN count(*)"),
-    )[0]
+    )?;
+    Ok(counts[0])
 }
-fn strs(c: &mut BoltClient, g: &str, q: &str) -> Vec<String> {
+fn strs(c: &mut BoltClient, g: &str, q: &str) -> std::io::Result<Vec<String>> {
     let (_c, rows) = c
         .run_pull(q, Some(g))
-        .unwrap_or_else(|e| panic!("query failed: {q}\n  {e}"));
-    rows.iter()
+        .map_err(|e| std::io::Error::other(format!("query failed: {q}\n  {e}")))?;
+    Ok(rows
+        .iter()
         .filter_map(|r| r.first().and_then(|v| v.as_str().map(str::to_string)))
-        .collect()
+        .collect())
 }
 
 /// One group-committed write-UNWIND batch. Returns wall time.
-fn batch(c: &mut BoltClient, g: &str, cypher: &str, rows: Vec<PsValue>) -> Duration {
+fn batch(
+    c: &mut BoltClient,
+    g: &str,
+    cypher: &str,
+    rows: Vec<PsValue>,
+) -> std::io::Result<Duration> {
     let t = Instant::now();
     c.run_pull_params(cypher, vec![("rows".into(), PsValue::List(rows))], Some(g))
-        .unwrap_or_else(|e| panic!("batch failed\n  {e}"));
-    t.elapsed()
+        .map_err(|e| std::io::Error::other(format!("batch failed\n  {e}")))?;
+    Ok(t.elapsed())
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = env("WC_HOST", "127.0.0.1");
-    let port: u16 = env("WC_PORT", "7699").parse().unwrap();
+    let port: u16 = env("WC_PORT", "7699").parse()?;
     let user = env("WC_USER", "wc");
     let pass = env("WC_PASS", "wcpw");
     let g = env("WC_GRAPH", "wd91m_fixed");
@@ -125,8 +133,8 @@ fn main() {
     // Varying batch sizes, cycled until the target is reached.
     let sizes: Vec<usize> = env("WC_BATCH_SIZES", "1000,2000,5000,10000,25000,50000")
         .split(',')
-        .map(|s| s.trim().parse().unwrap())
-        .collect();
+        .map(|s| s.trim().parse())
+        .collect::<Result<_, _>>()?;
 
     let conn = Conn {
         host: host.clone(),
@@ -134,27 +142,27 @@ fn main() {
         user: user.clone(),
         pass: pass.clone(),
     };
-    let mut c = conn.open().expect("connect+login");
+    let mut c = conn.open()?;
     println!("connected to {host}:{port} graph={g}");
 
     // ── 1. Basic correctness / availability over the core (through the overlay). ──
     println!("\n== PHASE 1: baseline correctness / availability ==");
     let t = Instant::now();
-    let c0 = ints(&mut c, &g, "MATCH (n:Entity) RETURN count(*)")[0];
+    let c0 = ints(&mut c, &g, "MATCH (n:Entity) RETURN count(*)")?[0];
     println!("  count(*) :Entity = {c0}  ({:?})", t.elapsed());
     let t = Instant::now();
     let seek = strs(
         &mut c,
         &g,
         "MATCH (n:Entity {wikidata_id: 412684}) RETURN n.name",
-    );
+    )?;
     println!("  indexed seek id 412684 -> {seek:?}  ({:?})", t.elapsed());
     let t = Instant::now();
     let hop = ints(
         &mut c,
         &g,
         "MATCH (n:Entity {wikidata_id: 412684})-[]->(m) RETURN count(m)",
-    );
+    )?;
     println!(
         "  1-hop out-degree of 412684 = {hop:?}  ({:?})",
         t.elapsed()
@@ -170,7 +178,7 @@ fn main() {
         &mut c,
         &g,
         &format!("MATCH (n:Entity) WHERE n.wikidata_id >= 0 RETURN n.wikidata_id LIMIT {need}"),
-    );
+    )?;
     println!("  fetched {} core ids ({:?})", core_ids.len(), t.elapsed());
     assert!(
         core_ids.len() >= need,
@@ -179,17 +187,17 @@ fn main() {
     );
     // Witness: an untouched core node whose id is strictly above every edit/delete id
     // (a cheap index seek just past the fetched ascending window).
-    let hi = *core_ids.iter().max().unwrap();
+    let hi = *core_ids.iter().max().ok_or("the graph has no core nodes")?;
     let witness = ints(
         &mut c,
         &g,
         &format!("MATCH (n:Entity) WHERE n.wikidata_id > {hi} RETURN n.wikidata_id LIMIT 1"),
-    )[0];
+    )?[0];
     let wname = strs(
         &mut c,
         &g,
         &format!("MATCH (n:Entity {{wikidata_id: {witness}}}) RETURN n.name"),
-    );
+    )?;
     println!("  witness id {witness} name = {wname:?}");
     assert!(!core_ids.contains(&witness), "witness must be untouched");
 
@@ -214,7 +222,7 @@ fn main() {
             &g,
             "UNWIND $rows AS r MERGE (n:Entity {wikidata_id: r.id}) SET n.name = 'wc-born'",
             rows,
-        );
+        )?;
         nbatches += 1;
         if d.as_millis() > 1500 {
             slow.push((nbatches, sz, d.as_millis()));
@@ -237,7 +245,7 @@ fn main() {
 
     // Verify the add via the bounded born-range count (index-served, cheap with a delta),
     // then also probe the whole-graph count(*) to time the fast-path loss.
-    let bc = born_count(&mut c, &g, born_base);
+    let bc = born_count(&mut c, &g, born_base)?;
     println!("  born-range count = {bc} (expected {added})");
     assert_eq!(bc, added as i64, "born-range count reflects the adds");
     count_all(&conn, &g, "after ADD");
@@ -262,7 +270,7 @@ fn main() {
             &g,
             "UNWIND $rows AS r MATCH (n:Entity {wikidata_id: r.id}) SET n.wc_edited = 1",
             rows,
-        );
+        )?;
         eb += 1;
         done += sz;
     }
@@ -282,7 +290,7 @@ fn main() {
             &g,
             "UNWIND $rows AS r MATCH (n:Entity {wikidata_id: r.id}) SET n.wc_edited = 1",
             rows,
-        );
+        )?;
         eb2 += 1;
         done += sz;
     }
@@ -297,17 +305,17 @@ fn main() {
         &mut c,
         &g,
         &format!("MATCH (n:Entity {{wikidata_id: {sample_core}}}) RETURN n.wc_edited"),
-    );
+    )?;
     let vn = ints(
         &mut c,
         &g,
         &format!("MATCH (n:Entity {{wikidata_id: {born_base}}}) RETURN n.wc_edited"),
-    );
+    )?;
     let vw = ints(
         &mut c,
         &g,
         &format!("MATCH (n:Entity {{wikidata_id: {witness}}}) RETURN n.wc_edited"),
-    );
+    )?;
     println!("  sampled core {sample_core} wc_edited={vc:?}, new {born_base} wc_edited={vn:?}, witness wc_edited={vw:?}");
     assert_eq!(vc, vec![1], "edited core node carries the marker");
     assert_eq!(vn, vec![1], "edited new node carries the marker");
@@ -332,13 +340,13 @@ fn main() {
         &g,
         "UNWIND $rows AS r MATCH (n:Entity {wikidata_id: r.id}) DELETE n",
         del_rows(&core_del_ids),
-    );
+    )?;
     batch(
         &mut c,
         &g,
         "UNWIND $rows AS r MATCH (n:Entity {wikidata_id: r.id}) DELETE n",
         del_rows(&new_del_ids),
-    );
+    )?;
     println!(
         "  deleted {} core + {} new",
         core_del_ids.len(),
@@ -348,7 +356,7 @@ fn main() {
     // ── 5. Final verification. ──
     println!("\n== PHASE 5: final verification ==");
     let new_del = del_total - core_del;
-    let bc2 = born_count(&mut c, &g, born_base);
+    let bc2 = born_count(&mut c, &g, born_base)?;
     println!("  born-range count = {bc2} (expected {})", added - new_del);
     assert_eq!(
         bc2,
@@ -363,7 +371,7 @@ fn main() {
             "MATCH (n:Entity {{wikidata_id: {}}}) RETURN n.name",
             core_del_ids[0]
         ),
-    );
+    )?;
     let gone_new = strs(
         &mut c,
         &g,
@@ -371,14 +379,14 @@ fn main() {
             "MATCH (n:Entity {{wikidata_id: {}}}) RETURN n.name",
             new_del_ids[0]
         ),
-    );
+    )?;
     assert!(gone_core.is_empty(), "deleted core id resolves empty");
     assert!(gone_new.is_empty(), "deleted new id resolves empty");
     let wafter = strs(
         &mut c,
         &g,
         &format!("MATCH (n:Entity {{wikidata_id: {witness}}}) RETURN n.name"),
-    );
+    )?;
     assert_eq!(
         wafter, wname,
         "witness name unchanged through the whole cycle"
@@ -387,9 +395,7 @@ fn main() {
 
     // ── 6. Diagnostics snapshot. ──
     println!("\n== PHASE 6: CALL slater.diagnostics() ==");
-    let (_c, rows) = c
-        .run_pull("CALL slater.diagnostics()", Some(&g))
-        .expect("diagnostics");
+    let (_c, rows) = c.run_pull("CALL slater.diagnostics()", Some(&g))?;
     for r in &rows {
         if r.len() >= 2 {
             let k = r[0].as_str().unwrap_or("");
@@ -402,4 +408,5 @@ fn main() {
             println!("  {k:32} {v}");
         }
     }
+    Ok(())
 }

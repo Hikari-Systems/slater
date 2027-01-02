@@ -989,7 +989,7 @@ fn build_inner(
         } else {
             // Resume past a completed ingest: the buckets survive in scratch; recover
             // counts/symbols/DDL from the checkpoint.
-            let s = resume.as_ref().unwrap();
+            let s = resume.as_ref().context("resuming without a checkpoint")?;
             node_count = s.node_count;
             edge_count = s.edge_count;
             labels = Interner::from_names(s.labels.clone());
@@ -1274,7 +1274,10 @@ fn build_inner(
                 )?;
                 fault_after("deduped");
             } else {
-                node_count = resume.as_ref().unwrap().node_count;
+                node_count = resume
+                    .as_ref()
+                    .context("resuming without a checkpoint")?
+                    .node_count;
             }
             drop(dedup_g);
         }
@@ -1282,7 +1285,10 @@ fn build_inner(
         // ---- resolve dump ids → provisional node ids, write the edge bucket -------
         let resolve_g = diag.phase("resolve");
         if resume_phase >= Phase::Resolved {
-            edge_count = resume.as_ref().unwrap().edge_count;
+            edge_count = resume
+                .as_ref()
+                .context("resuming without a checkpoint")?
+                .edge_count;
         } else if merge_mode {
             // Resolve each edge MERGE's endpoints by business key against the node-key
             // stream (sort-merge-join), collapse identical (src, reltype, dst) edges, and
@@ -1484,7 +1490,7 @@ fn build_inner(
     // ---- pass 2: clustering → node-id permutation -----------------------------
     let cluster_g = diag.phase("cluster");
     let perm = if resume_phase >= Phase::Clustered {
-        let s = resume.as_ref().unwrap();
+        let s = resume.as_ref().context("resuming without a checkpoint")?;
         if s.cluster_identity {
             Permutation::Identity
         } else {
@@ -1960,7 +1966,10 @@ fn build_inner(
                 });
             }
         });
-        if let Some(e) = err.into_inner().unwrap() {
+        if let Some(e) = err
+            .into_inner()
+            .expect("a worker that panicked has already ended the scope")
+        {
             return Err(e);
         }
     }
@@ -2132,7 +2141,10 @@ fn build_inner(
                 });
             }
         });
-        if let Some(e) = err.into_inner().unwrap() {
+        if let Some(e) = err
+            .into_inner()
+            .expect("a worker that panicked has already ended the scope")
+        {
             return Err(e);
         }
     }
@@ -2181,7 +2193,10 @@ fn build_inner(
                 });
             }
         });
-        if let Some(e) = err.into_inner().unwrap() {
+        if let Some(e) = err
+            .into_inner()
+            .expect("a worker that panicked has already ended the scope")
+        {
             return Err(e);
         }
     }
@@ -2269,7 +2284,7 @@ fn build_inner(
                 tmp_dir.join("reltype_src.post"),
                 reltype_count,
                 src.into_inner()
-                    .unwrap()
+                    .expect("a worker that panicked has already ended the scope")
                     .sorted()?
                     .map(|r| r.map(|e| (e.reltype, e.node))),
                 opts.block_size,
@@ -2281,7 +2296,7 @@ fn build_inner(
                 tmp_dir.join("reltype_tgt.post"),
                 reltype_count,
                 tgt.into_inner()
-                    .unwrap()
+                    .expect("a worker that panicked has already ended the scope")
                     .sorted()?
                     .map(|r| r.map(|e| (e.reltype, e.node))),
                 opts.block_size,
@@ -2295,7 +2310,9 @@ fn build_inner(
     block_sizes.insert("reltype_tgt.post".into(), opts.block_size as u32);
     // Recover the range sorters (now carrying the edge-range entries) for the range
     // ISAM phase below.
-    let range_sorters = range_mx.into_inner().unwrap();
+    let range_sorters = range_mx
+        .into_inner()
+        .expect("a worker that panicked has already ended the scope");
     drop(emit_topo_g);
 
     // Whole-graph metadata summaries — one post-emit pass over the finished
@@ -2374,7 +2391,11 @@ fn build_inner(
     // order — the order the band-parallel emit could not produce — assigning a dense
     // docid as we go, and fanning each document's carried terms out into the posting
     // stream keyed on that docid.
-    for (spec_stmt, sorter) in ft_edge_stmts.iter().zip(ft_edge_mx.into_inner().unwrap()) {
+    for (spec_stmt, sorter) in ft_edge_stmts.iter().zip(
+        ft_edge_mx
+            .into_inner()
+            .expect("a worker that panicked has already ended the scope"),
+    ) {
         let stem = format!("fulltext/edge_{}", spec_stmt.label_or_type);
         diag.set_op_detail(&stem);
         let mut docs =
@@ -2951,7 +2972,9 @@ impl BandSpill {
     pub(crate) fn finish(self) -> Result<(Vec<PathBuf>, Vec<u64>)> {
         let mut counts = Vec::with_capacity(self.writers.len());
         for m in self.writers {
-            let bw = m.into_inner().unwrap();
+            let bw = m
+                .into_inner()
+                .expect("a worker that panicked has already ended the scope");
             counts.push(bw.count);
             bw.w.finish()?;
         }
@@ -3841,7 +3864,13 @@ fn compute_graph_summaries(
                     })
                 })
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
         })
     };
 
@@ -3950,7 +3979,13 @@ fn compute_graph_summaries(
                     })
                 })
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
         })
     };
     for p in &spill_paths {

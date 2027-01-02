@@ -25,7 +25,7 @@
 //! it works in primitive `i64`/`f64` and `chrono` calendar types; the executor
 //! does the `Val` map-extraction + validation and wraps the results.
 
-use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveDateTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 
 const SECONDS_IN_DAY: i64 = 86_400;
 const SECONDS_IN_HOUR: i64 = 3_600;
@@ -48,11 +48,11 @@ fn to_ndt(secs: i64) -> NaiveDateTime {
         // The validated component/string ranges keep us well inside chrono's
         // proleptic-Gregorian domain; only an absurd out-of-range epoch second
         // could hit this, which our constructors never produce.
-        .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap().naive_utc())
+        .unwrap_or_else(|| DateTime::UNIX_EPOCH.naive_utc())
 }
 
 fn date_to_secs(d: NaiveDate) -> i64 {
-    d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
+    d.and_time(NaiveTime::MIN).and_utc().timestamp()
 }
 
 // ── Date construction (FalkorDB date.c / time_funcs.c AR_DATE) ─────────────────
@@ -126,7 +126,7 @@ fn quarter_date(year: i32, quarter: i64, day_of_quarter: i64) -> NaiveDate {
 }
 
 fn epoch_date() -> NaiveDate {
-    NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()
+    DateTime::UNIX_EPOCH.date_naive()
 }
 
 /// Signed day offset (chrono's `Days` is unsigned, so split on the sign).

@@ -273,8 +273,8 @@ impl BitPacked {
     /// (`width == 1`, all-zero payload) but the selector prefers its cheaper single-run `Rle`.
     /// `base` is the min; `width` covers `max - base`.
     fn from_values(values: &[u64]) -> Self {
-        let base = *values.iter().min().unwrap();
-        let max = *values.iter().max().unwrap();
+        let base = *values.iter().min().expect("a chunk is never empty");
+        let max = *values.iter().max().expect("a chunk is never empty");
         let span = max - base;
         let width = if span == 0 {
             1
@@ -800,8 +800,7 @@ impl PlaneChunk {
         let mut hi = self.len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            // `value_at` is in-range because mid < hi <= len.
-            if self.value_at(mid).unwrap() < x {
+            if self.value_at(mid).expect("mid < hi <= len") < x {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -1046,7 +1045,7 @@ impl KeyColumn {
 
     /// Lazily iterate the keys in ascending order (decodes from the plane; no materialisation).
     pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
-        (0..self.len()).map(move |i| self.0.value_at(i).unwrap())
+        (0..self.len()).map(move |i| self.0.value_at(i).expect("i < len"))
     }
 
     /// Approximate resident footprint (bytes).

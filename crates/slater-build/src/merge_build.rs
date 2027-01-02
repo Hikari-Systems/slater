@@ -97,7 +97,10 @@ impl PartSpill {
     }
     fn finish(self) -> Result<()> {
         for m in self.writers {
-            m.into_inner().unwrap().0.finish()?;
+            m.into_inner()
+                .expect("a worker that panicked has already ended the scope")
+                .0
+                .finish()?;
         }
         Ok(())
     }
@@ -184,7 +187,10 @@ fn par_partitions(threads: usize, f: impl Fn(usize) -> Result<()> + Sync) -> Res
             });
         }
     });
-    match err.into_inner().unwrap() {
+    match err
+        .into_inner()
+        .expect("a worker that panicked has already ended the scope")
+    {
         Some(e) => Err(e),
         None => Ok(()),
     }
@@ -1687,7 +1693,10 @@ pub(crate) fn resolve_edges(
                 });
             }
         });
-        if let Some(e) = err.into_inner().unwrap() {
+        if let Some(e) = err
+            .into_inner()
+            .expect("a worker that panicked has already ended the scope")
+        {
             return Err(e);
         }
     }
@@ -1715,7 +1724,7 @@ pub(crate) fn resolve_edges(
         let mut batcher = PartBatcher::new(&res_spill, batch_threshold);
         for ep in sorter.sorted()? {
             let ep = ep?;
-            loop {
+            let prov = loop {
                 match &cur_key {
                     Some(k) => match cmp_key_triple(k, &ep) {
                         Ordering::Less => {
@@ -1724,13 +1733,12 @@ pub(crate) fn resolve_edges(
                                 None => None,
                             };
                         }
-                        Ordering::Equal => break,
+                        Ordering::Equal => break k.prov,
                         Ordering::Greater => bail!(unmatched_endpoint(&ep)),
                     },
                     None => bail!(unmatched_endpoint(&ep)),
                 }
-            }
-            let prov = cur_key.as_ref().unwrap().prov;
+            };
             batcher.push(
                 part_of_u64(ep.edge_seq),
                 &ResolvedEndpoint {

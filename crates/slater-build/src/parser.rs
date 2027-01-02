@@ -278,7 +278,10 @@ fn node_match_from_pattern(pair: Pair<Rule>) -> Result<NodeMatch> {
         );
     }
     let extra_labels: Vec<String> = labels.collect();
-    let (key, value) = props.into_iter().next().unwrap();
+    let (key, value) = props
+        .into_iter()
+        .next()
+        .expect("exactly one entry, checked above");
     Ok(NodeMatch {
         label,
         extra_labels,

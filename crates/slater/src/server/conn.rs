@@ -100,7 +100,7 @@ impl ConnCtx {
             .filter(|g| acl.can_read(user, g))
             .collect();
         match readable.len() {
-            1 => Ok(readable.pop().unwrap()),
+            1 => Ok(readable.remove(0)),
             0 => Err(Failure::new(
                 CODE_FORBIDDEN,
                 format!("user '{user}' has no readable graph"),

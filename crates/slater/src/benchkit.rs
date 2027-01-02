@@ -77,31 +77,33 @@ pub fn write_scale(tag: &str, n: u64) -> (PathBuf, String) {
     let graph = "scale".to_string();
     let root = std::env::temp_dir().join(format!("slater_scalefix_{}_{tag}", std::process::id()));
     let dir = root.join(&graph).join(uuid.to_string());
-    std::fs::create_dir_all(dir.join("range")).unwrap();
+    std::fs::create_dir_all(dir.join("range")).expect("create the fixture directory");
 
     // node_props.blk — name(0) + age(1) on every node.
-    let mut np = PropsWriter::create(dir.join("node_props.blk"), BLOCK, LEVEL).unwrap();
+    let mut np = PropsWriter::create(dir.join("node_props.blk"), BLOCK, LEVEL)
+        .expect("write node properties");
     for i in 0..n {
         np.append(&[
             (0, Value::Str(format!("p{i:07}"))),
             (1, Value::Int((i % 100) as i64)),
         ])
-        .unwrap();
+        .expect("write node properties");
     }
-    np.finish().unwrap();
+    np.finish().expect("write node properties");
 
     // node_labels.blk — all :Person(0).
-    let mut nl = NodeLabelsWriter::create(dir.join("node_labels.blk"), BLOCK, LEVEL).unwrap();
+    let mut nl = NodeLabelsWriter::create(dir.join("node_labels.blk"), BLOCK, LEVEL)
+        .expect("write node labels");
     for _ in 0..n {
-        nl.append(&[0]).unwrap();
+        nl.append(&[0]).expect("write node labels");
     }
-    nl.finish().unwrap();
+    nl.finish().expect("write node labels");
 
     // edge_props.blk — the ring edges carry no properties.
     PropsWriter::create(dir.join("edge_props.blk"), BLOCK, LEVEL)
-        .unwrap()
+        .expect("create the edge-properties store")
         .finish()
-        .unwrap();
+        .expect("finish the edge-properties store");
 
     // topology.csr.blk — the :KNOWS ring (edges already ascending by src).
     let edges: Vec<Edge> = (0..n)
@@ -112,13 +114,13 @@ pub fn write_scale(tag: &str, n: u64) -> (PathBuf, String) {
             edge: EdgeId(i),
         })
         .collect();
-    write_csr(dir.join("topology.csr.blk"), n, &edges, BLOCK, LEVEL).unwrap();
+    write_csr(dir.join("topology.csr.blk"), n, &edges, BLOCK, LEVEL).expect("write the topology");
 
     // vectors.f32.blk — empty (no vector index), but the reader always opens it.
     VectorStoreWriter::create(dir.join("vectors.f32.blk"), BLOCK, LEVEL)
-        .unwrap()
+        .expect("create the vector store")
         .finish()
-        .unwrap();
+        .expect("finish the vector store");
 
     // range index on (Person, name); zero-padded names sort in id order.
     let idx: Vec<(Value, u64)> = (0..n)
@@ -130,7 +132,7 @@ pub fn write_scale(tag: &str, n: u64) -> (PathBuf, String) {
         BLOCK,
         LEVEL,
     )
-    .unwrap();
+    .expect("write the range index");
 
     // Summary vectors re-derived from the written stores (1 label, 1 reltype).
     let s = fixture_summaries(&dir, 1, 1);
@@ -140,11 +142,13 @@ pub fn write_scale(tag: &str, n: u64) -> (PathBuf, String) {
     let mut files = Vec::new();
     let add = |name: &str, files: &mut Vec<FileEntry>, bs: &mut BTreeMap<String, u32>| {
         let path = dir.join(name);
-        let bytes = std::fs::metadata(&path).unwrap().len();
+        let bytes = std::fs::metadata(&path)
+            .expect("read a fixture file's size")
+            .len();
         files.push(FileEntry {
             name: name.to_string(),
             bytes,
-            blake3: hash_file(&path).unwrap(),
+            blake3: hash_file(&path).expect("hash a fixture file"),
             sha256: None,
             crc32c: None,
         });
@@ -169,7 +173,7 @@ pub fn write_scale(tag: &str, n: u64) -> (PathBuf, String) {
 
     let manifest = Manifest {
         fulltext_indexes: Vec::new(),
-        magic: String::from_utf8(MAGIC.to_vec()).unwrap(),
+        magic: String::from_utf8(MAGIC.to_vec()).expect("the magic is ASCII"),
         format_version: FORMAT_VERSION,
         build_uuid: GenId(uuid),
         graph: graph.clone(),
@@ -207,13 +211,13 @@ pub fn write_scale(tag: &str, n: u64) -> (PathBuf, String) {
         mac: None,
         files,
     };
-    manifest.write_to_dir(&dir).unwrap();
+    manifest.write_to_dir(&dir).expect("write the manifest");
 
     std::fs::write(
         root.join(&graph).join("current"),
         format!("{}\n", uuid.hyphenated()),
     )
-    .unwrap();
+    .expect("point at the generation");
 
     (root, graph)
 }
@@ -259,15 +263,17 @@ pub fn build_stacked(tag: &str, n: u64, segments: usize) -> (PathBuf, String) {
 
     let wal = root.join("_wal");
     let vc = VectorIndexCache::new(1 << 20);
-    let mut graphs = Graphs::open_all(&root, None).unwrap();
+    let mut graphs = Graphs::open_all(&root, None).expect("open the fixture");
     graphs
         .enable_writable_layer(&bench_delta_cfg(&wal), &root, None)
-        .unwrap();
+        .expect("enable the writable layer");
 
     for s in 0..segments {
         {
-            let gen = graphs.get(&graph).unwrap();
-            let writer = graphs.writer(&graph).unwrap();
+            let gen = graphs.get(&graph).expect("the graph was just opened");
+            let writer = graphs
+                .writer(&graph)
+                .expect("the writable layer was just enabled");
             let base_off = n - (segments as u64) * SEG_WRITES + (s as u64) * SEG_WRITES;
             for k in 0..SEG_WRITES {
                 let id = base_off + k;
@@ -275,7 +281,7 @@ pub fn build_stacked(tag: &str, n: u64, segments: usize) -> (PathBuf, String) {
                     "MATCH (p:Person {{name:'p{id:07}'}}) SET p.age = {}",
                     900 + s
                 );
-                match parser::parse_statement(&q).unwrap() {
+                match parser::parse_statement(&q).expect("parse the query") {
                     parser::ast::Statement::Write(w) => {
                         execute_write(
                             &writer,
@@ -284,19 +290,19 @@ pub fn build_stacked(tag: &str, n: u64, segments: usize) -> (PathBuf, String) {
                             &HashMap::new(),
                             TEST_BOLT_VERSION,
                         )
-                        .unwrap();
+                        .expect("apply the write");
                     }
-                    other => panic!("expected a write statement, got {other:?}"),
+                    other => unreachable!("a SET is a write, got {other:?}"),
                 }
             }
         }
         graphs
             .flush_graph_to_segment(&graph, &vc, &root)
-            .unwrap()
+            .expect("flush the delta")
             .expect("a non-empty delta flushes to a segment");
     }
 
-    let gen = graphs.get(&graph).unwrap();
+    let gen = graphs.get(&graph).expect("the graph was just opened");
     assert_eq!(
         gen.stack().segments().len(),
         segments,
@@ -372,7 +378,7 @@ impl Reader {
     /// working set so a single read never evicts — then a miss count is exactly the distinct
     /// blocks touched).
     pub fn open(root: &Path, graph: &str, cache_bytes: usize) -> Self {
-        let gen = Generation::open(root, graph).unwrap();
+        let gen = Generation::open(root, graph).expect("open the graph");
         Self {
             gen,
             cache: BlockCache::new(cache_bytes),
@@ -387,18 +393,18 @@ impl Reader {
     /// call site used to rely on `Engine::new` leaving the budget unlimited, which stopped
     /// being true when the default became [`DEFAULT_MAX_INTERMEDIATE`] — silently capping
     /// the read-amplification benches at 1M elements and turning a fixture above that into
-    /// an `.unwrap()` panic that reads as a harness crash rather than a budget decision.
+    /// a panic that reads as a harness crash rather than a budget decision.
     /// [`BENCH_MAX_INTERMEDIATE`] is deliberately far above any shape these benches
     /// measure, so it backstops a runaway without ever being the thing being measured.
     pub fn run(&self, query: &str) -> usize {
-        let ast = parser::parse(query).unwrap();
+        let ast = parser::parse(query).expect("parse the query");
         let view = MergedView::new(&self.gen, slater_delta::DeltaSnapshot::empty());
         // Bind the owned result so the `Engine`/`view` borrows drop before the return.
         let result = Engine::new(&view, &self.cache)
             .with_max_intermediate(BENCH_MAX_INTERMEDIATE)
             .with_max_scan(BENCH_MAX_SCAN)
             .run(&ast)
-            .unwrap();
+            .expect("run the query");
         result.rows.len()
     }
 
@@ -412,7 +418,7 @@ impl Reader {
     /// fetches through the store, so the miss counts are identical to the fs reader's — only
     /// the per-block latency differs (see [`read_amp_cold_store`]).
     pub fn open_store(store: &dyn ObjectStore, graph: &str, cache_bytes: usize) -> Self {
-        let gen = Generation::open_with_store(store, graph, None).unwrap();
+        let gen = Generation::open_with_store(store, graph, None).expect("open the graph");
         Self {
             gen,
             cache: BlockCache::new(cache_bytes),
@@ -485,21 +491,25 @@ pub fn read_amp_cold(root: &Path, graph: &str, query: &str) -> ReadAmp {
 /// benchkit analogue of the server's test loader, so a fs-built stacked set can be served
 /// through an [`ObjectStore`] byte-for-byte.
 fn load_dir_into_store(store: &dyn ObjectStore, root: &Path, dir: &Path) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
+    for entry in std::fs::read_dir(dir).expect("list the fixture directory") {
+        let path = entry.expect("list the fixture directory").path();
         if path.is_dir() {
             load_dir_into_store(store, root, &path);
         } else {
             let key = path
                 .strip_prefix(root)
-                .unwrap()
+                .expect("the path is under the root")
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
             store
-                .put(&key, &std::fs::read(&path).unwrap(), None)
-                .unwrap();
+                .put(
+                    &key,
+                    &std::fs::read(&path).expect("read a fixture file"),
+                    None,
+                )
+                .expect("store the fixture file");
         }
     }
 }

@@ -102,12 +102,10 @@ fn parse_args() -> Result<Args> {
             _ => positionals.push(arg),
         }
     }
-    let (graph, cypher) = match positionals.len() {
-        1 => (None, positionals.pop().unwrap()),
-        2 => {
-            let cypher = positionals.pop().unwrap();
-            (positionals.pop(), cypher)
-        }
+    // The query comes last, after the graph's name if there is one.
+    let (cypher, graph) = (positionals.pop(), positionals.pop());
+    let (graph, cypher) = match cypher {
+        Some(cypher) if positionals.is_empty() => (graph, cypher),
         _ => bail!(
             "usage: slater query [GRAPH] [-q|--quiet] [-n|--repeat N] '<CYPHER>'\n\
              provide the Cypher query (and optionally the graph name) as positional arguments"

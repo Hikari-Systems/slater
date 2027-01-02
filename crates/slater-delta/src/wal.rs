@@ -994,6 +994,7 @@ fn maybe_inject_write_fault() -> Result<()> {
         )));
     }
     if trip_fault(&PANIC_WRITE_AFTER) {
+        // nosemgrep: unwrap-outside-tests -- compiled only for tests, which inject this panic
         panic!("injected WAL record-frame write panic");
     }
     Ok(())

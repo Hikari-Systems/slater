@@ -12,7 +12,7 @@
 // small, bounded symbol sets) are interned to ints in the MANIFEST instead.
 
 use anyhow::{bail, Result};
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use byteorder::{LittleEndian, ReadBytesExt};
 
 use crate::ids::Value;
 
@@ -252,7 +252,7 @@ pub fn write_value(buf: &mut Vec<u8>, v: &Value) {
         }
         Value::Float(f) => {
             buf.push(TAG_FLOAT);
-            buf.write_f64::<LittleEndian>(*f).unwrap();
+            buf.extend_from_slice(&f.to_le_bytes());
         }
         Value::Str(s) => {
             buf.push(TAG_STR);
@@ -270,7 +270,7 @@ pub fn write_value(buf: &mut Vec<u8>, v: &Value) {
             buf.push(TAG_VECTOR);
             write_uvarint(buf, xs.len() as u64);
             for x in xs {
-                buf.write_f32::<LittleEndian>(*x).unwrap();
+                buf.extend_from_slice(&x.to_le_bytes());
             }
         }
     }

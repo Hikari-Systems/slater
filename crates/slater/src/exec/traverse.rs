@@ -320,7 +320,7 @@ impl<'g, V: ReadView> Engine<'g, V> {
         if !unbound(pattern.start.var.as_ref()) {
             return None;
         }
-        let end = &pattern.rels.last().unwrap().1;
+        let end = &pattern.rels.last()?.1;
         let end_var = end.var.as_deref()?;
         // (1) End node already bound to a concrete node — lead with it.
         if matches!(binding.get(end_var), Some(Val::Node(_))) {
@@ -635,7 +635,7 @@ impl<'g, V: ReadView> Engine<'g, V> {
         {
             return None;
         }
-        let (last_rel, last_node) = pattern.rels.last().unwrap();
+        let (last_rel, last_node) = pattern.rels.last()?;
         if !last_rel.props.is_empty() {
             return None;
         }

@@ -243,7 +243,10 @@ where
                 });
             }
         });
-        if let Some(e) = err.into_inner().unwrap() {
+        if let Some(e) = err
+            .into_inner()
+            .expect("a worker that panicked has already ended the scope")
+        {
             return Err(e);
         }
         spill.finish()?;
@@ -314,7 +317,10 @@ where
                 });
             }
         });
-        if let Some(e) = err.into_inner().unwrap() {
+        if let Some(e) = err
+            .into_inner()
+            .expect("a worker that panicked has already ended the scope")
+        {
             return Err(e);
         }
     }

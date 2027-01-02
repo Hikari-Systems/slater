@@ -1280,8 +1280,7 @@ pub fn merge_run(
     zstd_level: i32,
     cipher: Option<&DeltaCipher>,
 ) -> Result<()> {
-    assert!(!run.is_empty(), "merge_run needs at least one segment");
-    let oldest = run.last().unwrap();
+    let oldest = run.last().context("merge_run needs at least one segment")?;
 
     // Fold the run through a DeltaSnapshot whose active memtable is empty but carries the
     // oldest member's bases — so `synthetic_base`/`edge_synthetic_base` (the min across

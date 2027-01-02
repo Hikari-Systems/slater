@@ -6,6 +6,7 @@
 //! helpers through `use super::*`; cross-module calls are `pub(crate)`.
 
 use super::*;
+use anyhow::Context;
 
 impl<'g, V: ReadView> Engine<'g, V> {
     pub(crate) fn project(
@@ -348,8 +349,8 @@ impl<'g, V: ReadView> Engine<'g, V> {
         // `percentile*` carry the constant percentile; every other aggregate's
         // value→result reduction is shared with the parallel path via `reduce_agg`.
         match lname.as_str() {
-            "percentilecont" => percentile_cont(&vals, percentile.unwrap()),
-            "percentiledisc" => percentile_disc(&vals, percentile.unwrap()),
+            "percentilecont" => percentile_cont(&vals, percentile.context("no percentile given")?),
+            "percentiledisc" => percentile_disc(&vals, percentile.context("no percentile given")?),
             other => reduce_agg(other, vals),
         }
     }

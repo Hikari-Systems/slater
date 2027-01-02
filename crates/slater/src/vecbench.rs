@@ -275,8 +275,8 @@ pub fn norm_stats(raw: &[Vec<f32>]) -> NormStats {
         min: norms[0],
         median,
         p99: at(0.99),
-        max: *norms.last().unwrap(),
-        max_over_median: norms.last().unwrap() / median.max(f64::MIN_POSITIVE),
+        max: at(1.0),
+        max_over_median: at(1.0) / median.max(f64::MIN_POSITIVE),
     }
 }
 
@@ -652,7 +652,7 @@ impl PointSet for IpPoints<'_> {
 pub fn highest_norm_node(raw: &[Vec<f32>]) -> VamanaIndex {
     (0..raw.len())
         .max_by(|&a, &b| l2_norm(&raw[a]).total_cmp(&l2_norm(&raw[b])))
-        .unwrap() as VamanaIndex
+        .expect("a benchmark has at least one vector") as VamanaIndex
 }
 
 /// **s-Delaunay neighbour selection (design §2.3).** From `candidates`, keep the `r` with the

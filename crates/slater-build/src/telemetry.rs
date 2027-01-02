@@ -98,6 +98,9 @@ pub fn load_config() -> (hs_utils::otel::OtelConfig, Vec<String>) {
     } else {
         "config.json".to_string()
     };
+    // Same layering as hs-utils' loader, which can't be used here: it fails without a config.json,
+    // and a build tool must run without one.
+    // nosemgrep: own-config-loader
     let sandbox = std::env::var("CONFIG_PATH").unwrap_or_else(|_| "/sandbox".to_string());
     let overlay = format!("{}/config.json", sandbox.trim_end_matches('/'));
     load_config_from(&[base, overlay], std::env::vars())

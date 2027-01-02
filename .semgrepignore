@@ -1,0 +1,6 @@
+# Files the Opengrep scan leaves out, each with its reason. This replaces Opengrep's built-in list, which
+# skips every tests/ folder: then no rule at all would run there. Rules that are only noise in tests skip
+# those folders themselves.
+
+# The graph the unit tests share. Compiled only for tests and benchmarks, and a test may panic.
+crates/slater/src/testgen.rs

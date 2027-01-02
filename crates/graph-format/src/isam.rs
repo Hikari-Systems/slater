@@ -177,7 +177,9 @@ where
                 &mut file,
                 &mut offset,
                 &mut tops,
-                first_key.take().unwrap(),
+                first_key
+                    .take()
+                    .expect("a block with entries has a first key"),
                 count,
                 &body,
                 zstd_level,
@@ -192,7 +194,9 @@ where
             &mut file,
             &mut offset,
             &mut tops,
-            first_key.take().unwrap(),
+            first_key
+                .take()
+                .expect("a block with entries has a first key"),
             count,
             &body,
             zstd_level,

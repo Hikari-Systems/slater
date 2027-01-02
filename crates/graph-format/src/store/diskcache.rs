@@ -62,8 +62,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use anyhow::{bail, Context, Result};
+use byteorder::{LittleEndian, ReadBytesExt};
 
 use super::{ObjectStore, RandomReadAt};
 use crate::iostats;
@@ -622,11 +622,11 @@ fn encode(key: &str, offset: u64, payload: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(23 + key.len() + payload.len());
     v.extend_from_slice(MAGIC);
     v.push(VERSION);
-    v.write_u16::<LittleEndian>(key.len() as u16).unwrap();
+    v.extend_from_slice(&(key.len() as u16).to_le_bytes());
     v.extend_from_slice(key.as_bytes());
-    v.write_u64::<LittleEndian>(offset).unwrap();
-    v.write_u32::<LittleEndian>(payload.len() as u32).unwrap();
-    v.write_u32::<LittleEndian>(crc).unwrap();
+    v.extend_from_slice(&offset.to_le_bytes());
+    v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    v.extend_from_slice(&crc.to_le_bytes());
     v.extend_from_slice(payload);
     v
 }
@@ -895,14 +895,21 @@ impl RandomReadAt for CachingRandomReadAt {
         }
         if !miss_ranges.is_empty() {
             let fetched = self.inner.read_ranges(&miss_ranges)?;
-            for (j, bytes) in fetched.into_iter().enumerate() {
-                let i = miss_idx[j];
+            if fetched.len() != miss_idx.len() {
+                bail!(
+                    "{}: asked the store for {} ranges, got {}",
+                    self.key,
+                    miss_idx.len(),
+                    fetched.len()
+                );
+            }
+            for (i, bytes) in miss_idx.into_iter().zip(fetched) {
                 let (offset, _) = ranges[i];
                 self.cache.put_async(&self.key, offset, &bytes);
                 out[i] = Some(bytes);
             }
         }
-        Ok(out.into_iter().map(|o| o.unwrap()).collect())
+        Ok(out.into_iter().flatten().collect())
     }
 }
 
@@ -1377,6 +1384,32 @@ mod tests {
             1,
             "second read served from disk"
         );
+    }
+
+    /// A store that answers with fewer ranges than it was asked for fails the read. It must not panic,
+    /// nor return blocks that no longer line up with the request.
+    #[test]
+    fn too_few_ranges_from_the_store_is_an_error() {
+        struct DropsLast;
+        impl RandomReadAt for DropsLast {
+            fn read_exact_at(&self, _: &mut [u8], _: u64) -> Result<()> {
+                Ok(())
+            }
+            fn len(&self) -> u64 {
+                100
+            }
+            fn read_ranges(&self, ranges: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
+                Ok(vec![vec![0; 10]; ranges.len() - 1])
+            }
+        }
+        let dir = tempdir::Guard::new();
+        let object = CachingRandomReadAt {
+            key: "k".into(),
+            inner: Arc::new(DropsLast),
+            cache: DiskCache::open(dir.path(), 1 << 20, TEST_QUEUE_BUDGET).unwrap(),
+        };
+        let err = object.read_ranges(&[(0, 10), (10, 10)]).unwrap_err();
+        assert_eq!(err.to_string(), "k: asked the store for 2 ranges, got 1");
     }
 
     #[test]

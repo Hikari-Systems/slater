@@ -30,7 +30,9 @@ fn render(v: &PsValue) -> String {
 
 fn main() {
     let host = env("WC_HOST", "127.0.0.1");
-    let port: u16 = env("WC_PORT", "7699").parse().unwrap();
+    let port: u16 = env("WC_PORT", "7699")
+        .parse()
+        .expect("WC_PORT is a port number");
     let user = env("WC_USER", "wc");
     let pass = env("WC_PASS", "wcpw");
     let g = env("WC_GRAPH", "wd91m_fixed");

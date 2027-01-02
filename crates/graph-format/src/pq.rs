@@ -522,7 +522,7 @@ fn kmeans(points: &[&[f32]], k: usize, dsub: usize, iters: usize, rng: &mut Lcg)
     centroids.push(points[rng.next_below(n)].to_vec());
     let mut nearest = vec![f64::INFINITY; n];
     while centroids.len() < k {
-        let last = centroids.last().unwrap();
+        let last = centroids.last().expect("seeded with one centroid above");
         let mut total = 0.0f64;
         for (i, p) in points.iter().enumerate() {
             let d = sq_l2(p, last);

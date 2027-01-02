@@ -1815,7 +1815,7 @@ impl Memtable {
             .values()
             .filter(|f| f.born_edge_id.is_some())
             .collect();
-        born_e.sort_by_key(|f| f.born_edge_id.unwrap());
+        born_e.sort_by_key(|f| f.born_edge_id);
         for (i, f) in born_e.iter().enumerate() {
             debug_assert_eq!(
                 f.born_edge_id.unwrap(),

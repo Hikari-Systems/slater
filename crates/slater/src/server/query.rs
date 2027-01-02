@@ -152,7 +152,9 @@ pub(crate) async fn run_query(
                 rows.push(encoded);
             }
 
-            let timing = if let Some(tally) = tally {
+            let timing = if let (Some(tally), Some(t_start), Some(t_after_exec)) =
+                (tally, t_start, t_after_exec)
+            {
                 let t_end = Instant::now();
                 if cacheable {
                     use super::telemetry::kv;
@@ -161,8 +163,6 @@ pub(crate) async fn run_query(
                         .result_cache
                         .add(1, &[kv("db.namespace", metric_graph), kv("result", result)]);
                 }
-                let t_start = t_start.unwrap();
-                let t_after_exec = t_after_exec.unwrap();
                 Some(QueryTiming {
                     result_cache_hit,
                     cost,

@@ -3531,7 +3531,7 @@ fn reverse_pattern(p: &Pattern) -> Pattern {
     for (_, n) in &p.rels {
         nodes.push(n.clone());
     }
-    let new_start = nodes.last().unwrap().clone();
+    let new_start = nodes.last().expect("the start was pushed above").clone();
     let mut new_rels = Vec::with_capacity(p.rels.len());
     for i in (0..p.rels.len()).rev() {
         let mut rel = p.rels[i].0.clone();
@@ -3778,7 +3778,7 @@ fn temporal_arith(op: BinOp, a: &Val, b: &Val) -> Result<Val> {
             }
             // temporal + duration (either order)
             (Val::Duration(d), t) | (t, Val::Duration(d)) if temporal_kind(t).is_some() => {
-                let k = temporal_kind(t).unwrap();
+                let k = temporal_kind(t).expect("checked by the guard");
                 Ok(rewrap_temporal(
                     k,
                     temporal::add_duration(k, temporal_secs(t), *d, false),
@@ -3792,7 +3792,7 @@ fn temporal_arith(op: BinOp, a: &Val, b: &Val) -> Result<Val> {
             }
             // temporal - duration only (duration - temporal is invalid)
             (t, Val::Duration(d)) if temporal_kind(t).is_some() => {
-                let k = temporal_kind(t).unwrap();
+                let k = temporal_kind(t).expect("checked by the guard");
                 Ok(rewrap_temporal(
                     k,
                     temporal::add_duration(k, temporal_secs(t), *d, true),

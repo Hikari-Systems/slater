@@ -126,14 +126,9 @@ pub fn write_merge_segment(
             );
         }
     }
-    let node_band = (
-        inputs.first().unwrap().manifest.node_band.0,
-        inputs.last().unwrap().manifest.node_band.1,
-    );
-    let edge_band = (
-        inputs.first().unwrap().manifest.edge_band.0,
-        inputs.last().unwrap().manifest.edge_band.1,
-    );
+    let (oldest, newest) = (&inputs[0].manifest, &inputs[inputs.len() - 1].manifest);
+    let node_band = (oldest.node_band.0, newest.node_band.1);
+    let edge_band = (oldest.edge_band.0, newest.edge_band.1);
     // An id born *within the run* (in its own band) has no layer below the run to supersede,
     // so its tombstone/removal is reclaimable; a below-run id's is carried.
     let within_run_node = |id: u64| node_band.0 <= id && id < node_band.1;

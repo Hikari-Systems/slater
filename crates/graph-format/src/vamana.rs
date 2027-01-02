@@ -455,7 +455,7 @@ fn compute_medoid(vectors: &[Vec<f32>]) -> usize {
     let mean_f32: Vec<f32> = mean.iter().map(|&x| x as f32).collect();
     (0..vectors.len())
         .min_by(|&a, &b| sq_l2(&vectors[a], &mean_f32).total_cmp(&sq_l2(&vectors[b], &mean_f32)))
-        .unwrap()
+        .expect("indexing vectors[0] above shows there is one")
 }
 
 // ── IP-native (MIPS) build — HIK-137 phase 2, Dot only ───────────────────────────
@@ -503,7 +503,7 @@ pub fn highest_norm_entry(vectors: &[Vec<f32>]) -> VamanaIndex {
                 .total_cmp(&l2_norm(&vectors[b]))
                 .then(b.cmp(&a)) // ascending-index tie-break: prefer the smaller index
         })
-        .unwrap() as VamanaIndex
+        .expect("an index is only built over at least one vector") as VamanaIndex
 }
 
 /// **s-Delaunay neighbour selection**: from `candidates`, keep the `r` with the strongest inner

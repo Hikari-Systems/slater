@@ -6,6 +6,7 @@
 //! helpers through `use super::*`; cross-module calls are `pub(crate)`.
 
 use super::*;
+use anyhow::Context;
 
 impl<'g, V: ReadView> Engine<'g, V> {
     /// Expand each input row with the `k` nearest neighbours from the named vector
@@ -239,7 +240,9 @@ impl<'g, V: ReadView> Engine<'g, V> {
                     )?,
                     None => vector::brute_force_knn_par(
                         self.fanout_pool.as_deref(),
-                        entries.as_ref().unwrap(),
+                        entries
+                            .as_ref()
+                            .context("brute-force search has neither a matrix nor entries")?,
                         &query,
                         k,
                         metric,
