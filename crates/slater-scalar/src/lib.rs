@@ -1136,4 +1136,237 @@ mod tests {
             Value::Float(f) if f.is_infinite()
         ));
     }
+
+    fn ints(xs: &[i64]) -> Value {
+        Value::List(xs.iter().map(|i| Value::Int(*i)).collect())
+    }
+    fn err(name: &str, args: &[Value]) -> String {
+        eval_pure(name, args).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn math_functions_give_known_values() {
+        for (name, x, want) in [
+            ("ceil", 1.2, 2.0),
+            ("floor", -1.2, -2.0),
+            ("sqrt", 9.0, 3.0),
+            ("log", std::f64::consts::E, 1.0),
+            ("log10", 1000.0, 3.0),
+            ("exp", 0.0, 1.0),
+            ("sin", std::f64::consts::FRAC_PI_2, 1.0),
+            ("cos", std::f64::consts::PI, -1.0),
+            ("tan", std::f64::consts::FRAC_PI_4, 1.0),
+            ("cot", std::f64::consts::FRAC_PI_4, 1.0),
+            ("asin", 1.0, std::f64::consts::FRAC_PI_2),
+            ("acos", 1.0, 0.0),
+            ("atan", 1.0, std::f64::consts::FRAC_PI_4),
+            ("degrees", std::f64::consts::PI, 180.0),
+            ("radians", 180.0, std::f64::consts::PI),
+            ("haversin", std::f64::consts::PI, 1.0),
+        ] {
+            match ev(name, &[Value::Float(x)]) {
+                Value::Float(got) => assert!((got - want).abs() < 1e-12, "{name}({x}) = {got}"),
+                other => panic!("{name}({x}) = {other:?}"),
+            }
+            assert_eq!(ev(name, &[s("x")]), Value::Null, "{name} of a string");
+        }
+        assert_eq!(ev("pi", &[]), Value::Float(std::f64::consts::PI));
+        assert_eq!(ev("e", &[]), Value::Float(std::f64::consts::E));
+        // atan2 takes y first.
+        assert_eq!(
+            ev("atan2", &[Value::Int(1), Value::Int(0)]),
+            Value::Float(std::f64::consts::FRAC_PI_2)
+        );
+        assert_eq!(ev("atan2", &[Value::Int(1), Value::Null]), Value::Null);
+        assert_eq!(ev("pow", &[s("x"), Value::Int(2)]), Value::Null);
+    }
+
+    #[test]
+    fn string_edges() {
+        assert_eq!(ev("ltrim", &[s(" x ")]), s("x "));
+        assert_eq!(ev("rtrim", &[s(" x ")]), s(" x"));
+        // Counted in characters, not bytes.
+        assert_eq!(ev("size", &[s("héé")]), Value::Int(3));
+        assert_eq!(ev("left", &[s("héé"), Value::Int(2)]), s("hé"));
+        assert_eq!(ev("right", &[s("ab"), Value::Int(9)]), s("ab"));
+        assert_eq!(ev("substring", &[s("abc"), Value::Int(1)]), s("bc"));
+        assert_eq!(ev("substring", &[s("abc"), Value::Int(9)]), s(""));
+        assert_eq!(
+            ev("string.join", &[Value::List(vec![s("a"), s("b")]), s("-")]),
+            s("a-b")
+        );
+        assert_eq!(
+            ev("string.join", &[Value::List(vec![s("a"), s("b")])]),
+            s("ab")
+        );
+        for name in ["reverse", "left", "right", "substring", "split", "replace"] {
+            assert_eq!(ev(name, &[Value::Null]), Value::Null, "{name}(NULL)");
+        }
+    }
+
+    #[test]
+    fn a_wrong_argument_is_an_error_that_names_the_function() {
+        let seven = Value::Int(7);
+        for name in [
+            "reverse",
+            "left",
+            "right",
+            "substring",
+            "split",
+            "replace",
+            "string.join",
+            "size",
+            "head",
+            "last",
+            "tail",
+            "list.dedup",
+            "list.sort",
+            "list.remove",
+            "list.insert",
+        ] {
+            let e = err(name, &[seven.clone(), seven.clone(), seven.clone()]);
+            assert!(e.contains(&format!("{name}()")), "{name}: {e}");
+        }
+        assert!(err("isempty", std::slice::from_ref(&seven)).contains("isEmpty()"));
+        assert!(err("left", &[s("abc"), Value::Int(-1)]).contains("non-negative"));
+        assert!(err("substring", &[s("abc"), Value::Int(-1)]).contains("start"));
+        assert!(err("substring", &[s("abc"), Value::Int(0), Value::Int(-1)]).contains("length"));
+        assert!(err("string.join", &[ints(&[1])]).contains("but was Integer"));
+        assert!(
+            err("string.join", &[Value::List(vec![]), seven.clone()]).contains("but was Integer")
+        );
+        assert!(
+            err("list.insertlistelements", std::slice::from_ref(&seven)).contains("needs a list")
+        );
+        assert!(err("list.insertlistelements", &[ints(&[1]), seven.clone()]).contains("second"));
+        assert!(err("list.remove", &[ints(&[1]), s("x")]).contains("integer index"));
+        assert!(err("tointegerlist", &[seven]).contains("needs a list"));
+    }
+
+    #[test]
+    fn null_and_empty_lists() {
+        for name in [
+            "size",
+            "head",
+            "last",
+            "tail",
+            "isempty",
+            "list.dedup",
+            "list.sort",
+            "list.remove",
+            "list.insert",
+            "list.insertlistelements",
+            "string.join",
+            "tostringlist",
+        ] {
+            assert_eq!(ev(name, &[Value::Null]), Value::Null, "{name}(NULL)");
+        }
+        assert_eq!(ev("head", &[ints(&[])]), Value::Null);
+        assert_eq!(ev("last", &[ints(&[])]), Value::Null);
+        assert_eq!(ev("tail", &[ints(&[])]), ints(&[]));
+        assert_eq!(ev("tail", &[ints(&[1, 2, 3])]), ints(&[2, 3]));
+        assert_eq!(ev("reverse", &[ints(&[1, 2])]), ints(&[2, 1]));
+        assert_eq!(ev("isempty", &[s("")]), Value::Bool(true));
+        assert_eq!(ev("size", &[Value::Vector(vec![0.5, 1.0])]), Value::Int(2));
+    }
+
+    #[test]
+    fn list_edits_take_negative_and_out_of_range_indexes() {
+        let xs = ints(&[1, 2, 3]);
+        let at = |i: i64| Value::Int(i);
+        assert_eq!(
+            ev("list.sort", &[ints(&[2, 3, 1]), Value::Bool(false)]),
+            ints(&[3, 2, 1])
+        );
+
+        assert_eq!(ev("list.remove", &[xs.clone(), at(0)]), ints(&[2, 3]));
+        assert_eq!(ev("list.remove", &[xs.clone(), at(-1)]), ints(&[1, 2]));
+        // A count past the end removes what is there; none, or no such index, removes nothing.
+        assert_eq!(ev("list.remove", &[xs.clone(), at(1), at(9)]), ints(&[1]));
+        assert_eq!(ev("list.remove", &[xs.clone(), at(1), at(0)]), xs);
+        assert_eq!(ev("list.remove", &[xs.clone(), at(3)]), xs);
+
+        let four = Value::Int(4);
+        assert_eq!(
+            ev("list.insert", &[xs.clone(), at(1), four.clone()]),
+            ints(&[1, 4, 2, 3])
+        );
+        // -1 is the slot after the last element.
+        assert_eq!(
+            ev("list.insert", &[xs.clone(), at(-1), four.clone()]),
+            ints(&[1, 2, 3, 4])
+        );
+        assert_eq!(ev("list.insert", &[xs.clone(), at(9), four]), xs);
+        assert_eq!(ev("list.insert", &[xs.clone(), at(0), Value::Null]), xs);
+        let no_dups = Value::Bool(false);
+        assert_eq!(
+            ev("list.insert", &[xs.clone(), at(0), at(2), no_dups.clone()]),
+            xs
+        );
+
+        let more = ints(&[3, 4, 4]);
+        let name = "list.insertlistelements";
+        assert_eq!(
+            ev(name, &[xs.clone(), more.clone(), at(0)]),
+            ints(&[3, 4, 4, 1, 2, 3])
+        );
+        // Without duplicates: neither repeated in the new list nor already present.
+        assert_eq!(
+            ev(name, &[xs.clone(), more.clone(), at(3), no_dups]),
+            ints(&[1, 2, 3, 4])
+        );
+        assert_eq!(ev(name, &[xs.clone(), Value::Null, at(0)]), xs);
+        assert_eq!(ev(name, &[xs.clone(), more, at(9)]), xs);
+    }
+
+    #[test]
+    fn lists_convert_element_by_element() {
+        let mixed = Value::List(vec![s("1"), s("x"), Value::Bool(true), Value::Null]);
+        let one = std::slice::from_ref(&mixed);
+        let null = Value::Null;
+        assert_eq!(
+            ev("tointegerlist", one),
+            Value::List(vec![
+                Value::Int(1),
+                null.clone(),
+                Value::Int(1),
+                null.clone()
+            ])
+        );
+        assert_eq!(
+            ev("tofloatlist", one),
+            Value::List(vec![
+                Value::Float(1.0),
+                null.clone(),
+                null.clone(),
+                null.clone()
+            ])
+        );
+        assert_eq!(
+            ev("tobooleanlist", one),
+            Value::List(vec![
+                null.clone(),
+                null.clone(),
+                Value::Bool(true),
+                null.clone()
+            ])
+        );
+        assert_eq!(
+            ev("tostringlist", one),
+            Value::List(vec![s("1"), s("x"), s("true"), null])
+        );
+    }
+
+    #[test]
+    fn typeof_names_every_stored_type() {
+        for (v, want) in [
+            (Value::Null, "Null"),
+            (Value::Bool(true), "Boolean"),
+            (Value::Float(1.0), "Float"),
+            (Value::List(vec![]), "List"),
+            (Value::Vector(vec![]), "Vectorf32"),
+        ] {
+            assert_eq!(ev("typeof", &[v]), s(want));
+        }
+    }
 }

@@ -438,3 +438,206 @@ pub(crate) fn schema_visualization() -> Rows {
         vec![vec![PsValue::List(vec![]), PsValue::List(vec![])]],
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest() -> Manifest {
+        serde_json::from_value(serde_json::json!({
+            "magic": "SLATER01", "formatVersion": 8,
+            "buildUuid": "00000000-0000-0000-0000-000012345678",
+            "graph": "g", "createdUnix": 0, "contentHash": "", "blockSizes": {},
+            "codec": "zstd", "zstdLevel": 3, "encryption": null,
+            "nodeCount": 4, "edgeCount": 6,
+            "labels": ["Person", "Doc"], "reltypes": ["KNOWS"], "propertyKeys": ["name", "age"],
+            "rangeIndexes": [
+                {"name": "node_Person_age", "entity": "node", "labelOrType": "Person", "property": "age"},
+                {"name": "edge_KNOWS_since", "entity": "edge", "labelOrType": "KNOWS", "property": "since"}
+            ],
+            "vectorIndexes": [{"label": "Doc", "property": "emb", "dim": 2, "metric": "cosine",
+                "count": 1, "firstRecord": 0, "mode": {"kind": "brute_force"}}],
+            "fulltextIndexes": [
+                {"name": "node_Doc", "entity": "node", "labelOrType": "Doc", "properties": ["title", "body"]},
+                {"name": "edge_KNOWS", "entity": "edge", "labelOrType": "KNOWS", "properties": ["note"]}
+            ],
+            "aclBlake3": null, "mac": null, "files": []
+        }))
+        .expect("a valid manifest")
+    }
+
+    /// One column of a result, by its name. Checks that every row is as wide as the header,
+    /// since a driver pairs the two by position.
+    fn col((names, rows): &Rows, name: &str) -> Vec<PsValue> {
+        let at = names.iter().position(|n| n == name).expect("the column");
+        assert!(rows.iter().all(|r| r.len() == names.len()));
+        rows.iter().map(|r| r[at].clone()).collect()
+    }
+    fn strs(xs: &[&str]) -> Vec<PsValue> {
+        xs.iter().map(|x| s(*x)).collect()
+    }
+    fn list(xs: &[&str]) -> PsValue {
+        PsValue::List(strs(xs))
+    }
+
+    #[test]
+    fn schema_lists_come_from_the_manifest() {
+        let m = manifest();
+        assert_eq!(col(&db_labels(&m), "label"), strs(&["Person", "Doc"]));
+        assert_eq!(
+            col(&db_relationship_types(&m), "relationshipType"),
+            strs(&["KNOWS"])
+        );
+        assert_eq!(
+            col(&db_property_keys(&m), "propertyKey"),
+            strs(&["name", "age"])
+        );
+    }
+
+    #[test]
+    fn every_index_kind_is_listed_in_both_neo4j_forms() {
+        let m = manifest();
+        for rows in [show_indexes(&m), db_indexes(&m)] {
+            assert_eq!(
+                col(&rows, "name"),
+                strs(&[
+                    "node_Person_age",
+                    "edge_KNOWS_since",
+                    "vector_Doc_emb",
+                    "fulltext_node_Doc",
+                    "fulltext_edge_KNOWS",
+                ])
+            );
+            assert_eq!(
+                col(&rows, "type"),
+                strs(&["RANGE", "RANGE", "VECTOR", "FULLTEXT", "FULLTEXT"])
+            );
+            assert_eq!(
+                col(&rows, "entityType"),
+                strs(&["NODE", "RELATIONSHIP", "NODE", "NODE", "RELATIONSHIP"])
+            );
+            assert_eq!(col(&rows, "labelsOrTypes")[1], list(&["KNOWS"]));
+            // A full-text index is one row, whatever it covers.
+            assert_eq!(col(&rows, "properties")[3], list(&["title", "body"]));
+            assert_eq!(
+                col(&rows, "id"),
+                (0..5).map(PsValue::Int).collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(col(&show_indexes(&m), "indexProvider")[2], s("vector-2.0"));
+        assert_eq!(col(&db_indexes(&m), "provider")[3], s("fulltext-1.0"));
+    }
+
+    #[test]
+    fn memgraph_index_info_joins_the_properties() {
+        assert_eq!(
+            col(&show_index_info(&manifest()), "property"),
+            strs(&["age", "since", "emb", "title, body", "note"])
+        );
+    }
+
+    #[test]
+    fn storage_info_counts_and_survives_an_empty_graph() {
+        let mut m = manifest();
+        let info = show_storage_info(&m);
+        assert_eq!(
+            col(&info, "value"),
+            vec![
+                PsValue::Int(4),
+                PsValue::Int(6),
+                PsValue::Float(1.5),
+                PsValue::Int(2),
+                PsValue::Int(1),
+            ]
+        );
+        m.node_count = 0;
+        assert_eq!(
+            col(&show_storage_info(&m), "value")[2],
+            PsValue::Float(0.0),
+            "no division by zero"
+        );
+    }
+
+    #[test]
+    fn cache_pools_follow_the_storage_rows() {
+        let m = manifest();
+        let pool = CachePoolStat {
+            name: "block",
+            bytes: 10,
+            entries: 2,
+            hits: 3,
+            misses: 4,
+            evictions: 5,
+        };
+        let rows = show_storage_info_with_caches(&m, &[pool]);
+        let base = show_storage_info(&m).1.len();
+        assert_eq!(
+            col(&rows, "storage info")[base..],
+            strs(&[
+                "block_cache_bytes",
+                "block_cache_entries",
+                "block_cache_hits",
+                "block_cache_misses",
+                "block_cache_evictions",
+            ])
+        );
+        assert_eq!(
+            col(&rows, "value")[base..],
+            [10, 2, 3, 4, 5].map(PsValue::Int)
+        );
+    }
+
+    #[test]
+    fn databases_show_which_is_default_and_which_is_writable() {
+        let dbs = [("a".to_string(), true), ("b".to_string(), false)];
+        let rows = show_databases(&dbs, "host:7687", |g| g == "b");
+        assert_eq!(col(&rows, "name"), strs(&["a", "b"]));
+        assert_eq!(col(&rows, "access"), strs(&["read-only", "read-write"]));
+        assert_eq!(
+            col(&rows, "writer"),
+            [false, true].map(PsValue::Bool).to_vec()
+        );
+        for flag in ["default", "home"] {
+            assert_eq!(col(&rows, flag), [true, false].map(PsValue::Bool).to_vec());
+        }
+        assert_eq!(col(&rows, "address"), strs(&["host:7687", "host:7687"]));
+        assert_eq!(
+            col(&show_databases_memgraph(&dbs), "Name"),
+            strs(&["a", "b"])
+        );
+        assert_eq!(col(&show_database(Some("a")), "Name"), strs(&["a"]));
+        assert_eq!(col(&show_database(None), "Name"), strs(&["memgraph"]));
+    }
+
+    #[test]
+    fn server_probes_answer_what_the_clients_check() {
+        assert_eq!(col(&dbms_components(), "versions"), vec![list(&["5.4.0"])]);
+        assert_eq!(
+            col(&show_version(), "version"),
+            vec![s(format!("Slater {}", env!("CARGO_PKG_VERSION")))]
+        );
+        let licence = show_license_info();
+        let valid = col(&licence, "license info")
+            .iter()
+            .position(|k| *k == s("is_valid"))
+            .expect("is_valid");
+        assert_eq!(col(&licence, "value")[valid], s("true"));
+        assert_eq!(
+            col(&show_replication_role(), "replication role"),
+            strs(&["main"])
+        );
+        assert!(col(&show_procedures(), "mode")
+            .iter()
+            .all(|m| *m == s("READ")));
+        assert_eq!(
+            col(&schema_visualization(), "nodes"),
+            vec![PsValue::List(vec![])]
+        );
+        assert_eq!(empty(&["x", "y"]), (cols(&["x", "y"]), vec![]));
+        let given = [("rss".to_string(), PsValue::Int(1))];
+        assert_eq!(
+            col(&server_diagnostics(&given), "value"),
+            vec![PsValue::Int(1)]
+        );
+    }
+}
