@@ -71,36 +71,29 @@ pub enum Request {
 
 /// Decode a single request from a **de-chunked** message body.
 pub fn decode_request(body: &[u8]) -> Result<Request> {
-    let (tag, mut fields) = match packstream::from_slice(body)? {
+    let (tag, fields) = match packstream::from_slice(body)? {
         PsValue::Struct { tag, fields } => (tag, fields),
         other => bail!("bolt: expected a message struct, got {other:?}"),
     };
 
-    let expect = |n: usize, name: &str| -> Result<()> {
-        if fields.len() != n {
-            bail!("bolt: {name} expects {n} field(s), got {}", fields.len());
-        }
-        Ok(())
-    };
-
     match tag {
         tag::HELLO => {
-            expect(1, "HELLO")?;
-            Ok(Request::Hello(take_map(fields.pop().unwrap(), "HELLO")?))
+            let [auth] = exactly(fields, "HELLO")?;
+            Ok(Request::Hello(take_map(auth, "HELLO")?))
         }
         tag::LOGON => {
-            expect(1, "LOGON")?;
-            Ok(Request::Logon(take_map(fields.pop().unwrap(), "LOGON")?))
+            let [auth] = exactly(fields, "LOGON")?;
+            Ok(Request::Logon(take_map(auth, "LOGON")?))
         }
         tag::LOGOFF => {
-            expect(0, "LOGOFF")?;
+            let [] = exactly(fields, "LOGOFF")?;
             Ok(Request::Logoff)
         }
         tag::RUN => {
-            expect(3, "RUN")?;
-            let extra = take_map(fields.pop().unwrap(), "RUN.extra")?;
-            let params = take_map(fields.pop().unwrap(), "RUN.params")?;
-            let query = match fields.pop().unwrap() {
+            let [query, params, extra] = exactly(fields, "RUN")?;
+            let extra = take_map(extra, "RUN.extra")?;
+            let params = take_map(params, "RUN.params")?;
+            let query = match query {
                 PsValue::String(s) => s,
                 other => bail!("bolt: RUN query must be a string, got {other:?}"),
             };
@@ -111,38 +104,43 @@ pub fn decode_request(body: &[u8]) -> Result<Request> {
             })
         }
         tag::PULL => {
-            expect(1, "PULL")?;
-            Ok(Request::Pull(take_map(fields.pop().unwrap(), "PULL")?))
+            let [extra] = exactly(fields, "PULL")?;
+            Ok(Request::Pull(take_map(extra, "PULL")?))
         }
         tag::DISCARD => {
-            expect(1, "DISCARD")?;
-            Ok(Request::Discard(take_map(
-                fields.pop().unwrap(),
-                "DISCARD",
-            )?))
+            let [extra] = exactly(fields, "DISCARD")?;
+            Ok(Request::Discard(take_map(extra, "DISCARD")?))
         }
         tag::BEGIN => {
-            expect(1, "BEGIN")?;
-            Ok(Request::Begin(take_map(fields.pop().unwrap(), "BEGIN")?))
+            let [extra] = exactly(fields, "BEGIN")?;
+            Ok(Request::Begin(take_map(extra, "BEGIN")?))
         }
         tag::COMMIT => {
-            expect(0, "COMMIT")?;
+            let [] = exactly(fields, "COMMIT")?;
             Ok(Request::Commit)
         }
         tag::ROLLBACK => {
-            expect(0, "ROLLBACK")?;
+            let [] = exactly(fields, "ROLLBACK")?;
             Ok(Request::Rollback)
         }
         tag::RESET => {
-            expect(0, "RESET")?;
+            let [] = exactly(fields, "RESET")?;
             Ok(Request::Reset)
         }
         tag::GOODBYE => {
-            expect(0, "GOODBYE")?;
+            let [] = exactly(fields, "GOODBYE")?;
             Ok(Request::Goodbye)
         }
         other => bail!("bolt: unsupported message tag 0x{other:02X}"),
     }
+}
+
+/// The fields of a message that carries exactly `N` of them.
+fn exactly<const N: usize>(fields: Vec<PsValue>, name: &str) -> Result<[PsValue; N]> {
+    let got = fields.len();
+    fields
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("bolt: {name} expects {N} field(s), got {got}"))
 }
 
 /// Ensure a field is a `Map`, returning it unchanged.

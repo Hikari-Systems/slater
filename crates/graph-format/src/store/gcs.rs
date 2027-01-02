@@ -55,7 +55,8 @@ use super::asyncbridge::{run_blocking, BackgroundRuntime};
 use super::{join_key, FileIntegrity, ObjectStore, RandomReadAt};
 
 /// Connection parameters for a GCS bucket.
-#[derive(Clone, Debug, Default)]
+// No `Debug`: it holds the service-account key.
+#[derive(Clone, Default)]
 pub struct GcsConfig {
     /// Bucket name (no `gs://` scheme).
     pub bucket: String,

@@ -289,12 +289,12 @@ impl EfChunk {
         if body.len() < 9 {
             bail!("ef chunk body too short: {} bytes", body.len());
         }
-        let n = u32::from_le_bytes(body[0..4].try_into().unwrap());
+        let n = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
         let l = body[4];
         // Same invariant, same reasoning as `plane::EfMono::deserialize`: `l` is attacker-
         // controlled and every later shift by it is silently masked in release.
         plane::check_low_bits("ef degree chunk", l)?;
-        let nwords = u32::from_le_bytes(body[5..9].try_into().unwrap()) as usize;
+        let nwords = u32::from_le_bytes([body[5], body[6], body[7], body[8]]) as usize;
         let m = n as usize + 1;
         let low_bytes = (m * l as usize).div_ceil(8);
         let high_bytes = nwords * 8;
@@ -459,7 +459,12 @@ impl RleChunk {
             }
             values.push(value);
             starts.push(acc as u32);
-            acc += len;
+            // Checked: lengths that wrap back to `n` would pass the sum below and leave a run
+            // start far past the end of the values.
+            acc = match acc.checked_add(len) {
+                Some(sum) if sum <= n as u64 => sum,
+                _ => bail!("rle degree-chunk run lengths exceed {n}"),
+            };
         }
         if acc != n as u64 {
             bail!("rle degree-chunk run lengths sum to {acc}, expected {n}");
@@ -662,7 +667,7 @@ pub fn decode_chunk(bytes: &[u8]) -> Result<DegreeChunk> {
             if body.len() < 4 {
                 bail!("zstd degree-chunk body too short: {} bytes", body.len());
             }
-            let n = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+            let n = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
             // `n` is an on-disk `u32`, so `n * 4` is at most 16 GiB and cannot wrap; it is a
             // *claim*, which `decompress` enforces as a hard output cap (and refuses outright
             // above the block ceiling) rather than pre-allocating on it.

@@ -177,7 +177,7 @@ where
                 // Classify a reassembly-cap breach for diagnostics before the error
                 // propagates and closes the connection. `sess.user.is_none()` selects
                 // the pre-auth vs authenticated counter (the caps differ by auth state).
-                if e.to_string().contains("exceed") {
+                if e.downcast_ref::<chunk::MessageTooLarge>().is_some() {
                     ctx.diag.record_msg_too_large(sess.user.is_none());
                 }
                 return Err(e);

@@ -63,7 +63,7 @@ use crate::fulltext::search::TermPattern;
 use crate::ids::Value;
 use crate::isam::{write_isam_sorted, IsamReader};
 use crate::store::RandomReadAt;
-use crate::wire::{read_uvarint, write_uvarint};
+use crate::wire::{capacity_for, read_uvarint, write_uvarint};
 
 /// Documents per posting chunk. Fixed, so a chunk index is a chunk index — the reader
 /// never needs a per-term chunk size, and a term's `n`th chunk is `first_chunk + n`.
@@ -708,7 +708,7 @@ impl FulltextCursor<'_> {
         let doc_df = read_uvarint(r)?;
         let first_chunk = read_uvarint(r)?;
         let chunk_count = read_uvarint(r)?;
-        let mut skips = Vec::with_capacity(chunk_count as usize);
+        let mut skips = Vec::with_capacity(capacity_for(chunk_count as usize, r.len(), 1));
         let mut prev = 0u64;
         for n in 0..chunk_count {
             let d = read_uvarint(r)?;
@@ -745,14 +745,16 @@ impl FulltextCursor<'_> {
         let mut bytes = self.post.read(meta.first_chunk + n)?;
         let r = &mut bytes;
         let count = read_uvarint(r)? as usize;
-        let mut docs = Vec::with_capacity(count);
+        // `count` is off disk: each document costs a byte or more, so a forged one fails on
+        // its first short read and not in the allocator.
+        let mut docs = Vec::with_capacity(capacity_for(count, r.len(), 1));
         let mut prev = 0u64;
         for i in 0..count {
             let d = read_uvarint(r)?;
             prev = if i == 0 { d } else { prev + d };
             docs.push(prev);
         }
-        let mut tfs = Vec::with_capacity(count);
+        let mut tfs = Vec::with_capacity(docs.len());
         for _ in 0..count {
             tfs.push(read_uvarint(r)? as u32);
         }
@@ -858,6 +860,35 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A forged count must fail on a short read. Reserving for it first would abort the process.
+    #[test]
+    fn a_forged_count_is_an_error_not_an_allocation() {
+        let dir = tmp("forged");
+        build(&dir, "node_Doc", &[(10, vec!["Alice"])], false);
+        let forge = |suffix: &str, fields: &[u64]| {
+            let path = dir.join(format!("node_Doc{suffix}"));
+            let mut w = BlockFileWriter::create_with_cipher(path, 4096, 3, None).unwrap();
+            let mut rec = Vec::new();
+            for f in fields {
+                write_uvarint(&mut rec, *f);
+            }
+            w.append_record(&rec).unwrap();
+            w.finish().unwrap();
+        };
+
+        let r = FulltextReader::open(&dir, "node_Doc", false, &no_cipher).unwrap();
+        let meta = r.term_metas("alice").unwrap().remove(0);
+        drop(r);
+        forge(".post.blk", &[u64::MAX]);
+        let r = FulltextReader::open(&dir, "node_Doc", false, &no_cipher).unwrap();
+        assert!(r.chunk(&meta, 0).is_err());
+
+        // field, field_df, doc_df, first_chunk, chunk_count
+        forge(".ftm.blk", &[0, 1, 1, 0, u64::MAX]);
+        let r = FulltextReader::open(&dir, "node_Doc", false, &no_cipher).unwrap();
+        assert!(r.term_metas("alice").is_err());
     }
 
     #[test]

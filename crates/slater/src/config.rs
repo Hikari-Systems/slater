@@ -122,7 +122,8 @@ mod de {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+// No `Debug` here or on the two object-store blocks: they hold credentials.
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub server: ServerConfig,
@@ -395,7 +396,7 @@ impl TlsConfig {
 
 /// Which storage backend serves generation files. The byte format is identical
 /// across backends; only where the bytes come from differs.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataBackendConfig {
     /// `fs` (local filesystem rooted at `fs.dir`, the default) or `s3`.
@@ -463,7 +464,7 @@ impl DataBackendConfig {
 }
 
 /// S3 (or S3-compatible) connection settings.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct S3BackendConfig {
     /// Bucket name.
@@ -516,7 +517,7 @@ pub struct S3BackendConfig {
 /// GCS connection settings. All fields live under `dataBackend.gcs.*` (env
 /// `dataBackend__gcs__*`), mirroring [`S3BackendConfig`] one-for-one; the
 /// disk-cache fields are backend-neutral and behave identically.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GcsBackendConfig {
     /// Bucket name (no `gs://` scheme).

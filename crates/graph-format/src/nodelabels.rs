@@ -56,10 +56,10 @@ pub fn encode_labels_bitmask(label_ids: &[u32]) -> [u8; 8] {
 
 /// Decode a bitmask record (`u64` LE) into ascending label ids.
 fn decode_labels_bitmask(rec: &[u8]) -> Result<Vec<u32>> {
-    if rec.len() != 8 {
+    let Ok(bytes) = <[u8; 8]>::try_from(rec) else {
         bail!("bitmask label record is {} bytes, expected 8", rec.len());
-    }
-    let mut mask = u64::from_le_bytes(rec.try_into().unwrap());
+    };
+    let mut mask = u64::from_le_bytes(bytes);
     let mut out = Vec::with_capacity(mask.count_ones() as usize);
     while mask != 0 {
         out.push(mask.trailing_zeros());

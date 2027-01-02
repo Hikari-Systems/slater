@@ -819,11 +819,11 @@ impl L0Reader {
         if version != OFFHEAP_VERSION {
             bail!("unsupported off-heap L0 version {version} (expected {OFFHEAP_VERSION})");
         }
-        if r.len() < 16 {
+        let Some((scope, rest)) = r.split_first_chunk::<16>() else {
             bail!("L0 segment {dir:?}: short meta (scope)");
-        }
-        let scope = u128::from_le_bytes(r[..16].try_into().unwrap());
-        r = &r[16..];
+        };
+        let scope = u128::from_le_bytes(*scope);
+        r = rest;
         let synthetic_base = read_uvarint(&mut r)?;
         let edge_synthetic_base = read_uvarint(&mut r)?;
         let node_delta_count = read_uvarint(&mut r)?;

@@ -1181,11 +1181,11 @@ fn replay_bytes(bytes: &[u8], cipher: Option<&FileCipher>, out: &mut Replay) -> 
     let mut pending: Vec<WalRecord> = Vec::new();
     while pos < bytes.len() {
         // Frame header: len:u32 ‖ crc:u32. A short read here is the crash tail.
-        if pos + 8 > bytes.len() {
+        let Some(&[l0, l1, l2, l3, c0, c1, c2, c3]) = bytes[pos..].first_chunk::<8>() else {
             break;
-        }
-        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+        };
+        let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+        let crc = u32::from_le_bytes([c0, c1, c2, c3]);
         // A zero-filled page is a torn tail, not a frame. `crc32c(&[]) == 0`, so
         // `len=0, crc=0` is the one shape whose checksum is self-consistent by accident
         // and sails through the CRC gate below — leaving `read_u8` to bail on the empty

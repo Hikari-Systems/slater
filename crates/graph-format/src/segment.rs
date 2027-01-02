@@ -346,11 +346,11 @@ pub fn decode_segment_meta(meta: &[u8]) -> Result<SegmentMeta> {
     if version != SEGMENT_VERSION {
         bail!("unsupported segment version {version} (this build understands {SEGMENT_VERSION})");
     }
-    if r.len() < 16 {
+    let Some((scope, rest)) = r.split_first_chunk::<16>() else {
         bail!("segment meta: short (scope)");
-    }
-    let scope = u128::from_le_bytes(r[..16].try_into().unwrap());
-    r = &r[16..];
+    };
+    let scope = u128::from_le_bytes(*scope);
+    r = rest;
     let node_keys = r_keycol(&mut r)?;
     let adj_out_keys = r_keycol(&mut r)?;
     let adj_in_keys = r_keycol(&mut r)?;

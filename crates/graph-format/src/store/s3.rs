@@ -43,7 +43,8 @@ use super::asyncbridge::{run_blocking, BackgroundRuntime};
 use super::{join_key, FileIntegrity, ObjectStore, RandomReadAt};
 
 /// Connection parameters for an S3 (or S3-compatible, e.g. MinIO) bucket.
-#[derive(Clone, Debug)]
+// No `Debug`: it holds the secret key.
+#[derive(Clone)]
 pub struct S3Config {
     /// Bucket name.
     pub bucket: String,

@@ -236,6 +236,8 @@ impl Diagnostics {
             Some(ExecLimit::ShortestPathCap(_)) => &self.fail_shortest_path,
             None => {
                 if err.downcast_ref::<crate::parser::QueryTooDeep>().is_some()
+                    // The parser's syntax errors have no type. A reworded one counts as `other`.
+                    // nosemgrep: error-told-apart-by-its-text
                     || err.to_string().contains("syntax error")
                 {
                     &self.fail_parse

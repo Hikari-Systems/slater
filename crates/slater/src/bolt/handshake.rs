@@ -80,9 +80,8 @@ pub fn handle_client_hello(buf: &[u8; 20]) -> anyhow::Result<[u8; 4]> {
         minor: 0,
         range: 0,
     }; 4];
-    for (i, p) in proposals.iter_mut().enumerate() {
-        let off = 4 + i * 4;
-        *p = Proposal::from_bytes(buf[off..off + 4].try_into().unwrap());
+    for (p, bytes) in proposals.iter_mut().zip(buf[4..].as_chunks::<4>().0) {
+        *p = Proposal::from_bytes(*bytes);
     }
     Ok(negotiate(&proposals))
 }

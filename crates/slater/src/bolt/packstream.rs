@@ -275,14 +275,19 @@ impl<'a> Decoder<'a> {
         Ok(s)
     }
 
+    /// [`Self::take`] with the length in the type, for the fixed-width integers.
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        Ok(self.take(N)?.try_into()?)
+    }
+
     fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
     fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
+        Ok(u16::from_be_bytes(self.take_array()?))
     }
     fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(u32::from_be_bytes(self.take_array()?))
     }
 
     /// Decode the next value, guarding against unbounded container recursion and
@@ -326,19 +331,13 @@ impl<'a> Decoder<'a> {
             0xA0..=0xAF => self.read_map((m & 0x0F) as usize),
             0xB0..=0xBF => self.read_struct((m & 0x0F) as usize),
             0xC0 => Ok(PsValue::Null),
-            0xC1 => {
-                let bytes: [u8; 8] = self.take(8)?.try_into().unwrap();
-                Ok(PsValue::Float(f64::from_be_bytes(bytes)))
-            }
+            0xC1 => Ok(PsValue::Float(f64::from_be_bytes(self.take_array()?))),
             0xC2 => Ok(PsValue::Bool(false)),
             0xC3 => Ok(PsValue::Bool(true)),
             0xC8 => Ok(PsValue::Int(self.u8()? as i8 as i64)),
             0xC9 => Ok(PsValue::Int(self.u16()? as i16 as i64)),
             0xCA => Ok(PsValue::Int(self.u32()? as i32 as i64)),
-            0xCB => {
-                let bytes: [u8; 8] = self.take(8)?.try_into().unwrap();
-                Ok(PsValue::Int(i64::from_be_bytes(bytes)))
-            }
+            0xCB => Ok(PsValue::Int(i64::from_be_bytes(self.take_array()?))),
             0xCC => {
                 let n = self.u8()? as usize;
                 Ok(PsValue::Bytes(self.take(n)?.to_vec()))

@@ -289,6 +289,7 @@ impl Graphs {
     pub fn acl_digest_acceptable(&self, digest: &str) -> bool {
         self.graphs.values().all(|slot| {
             match slot.read().unwrap().manifest().acl_blake3.as_deref() {
+                // nosemgrep: non-constant-time-secret-compare -- a file's BLAKE3 digest, not a secret
                 Some(stamp) => stamp == digest,
                 None => true,
             }

@@ -227,6 +227,21 @@ fn rle_plane_element_count_cannot_declare_a_34gb_materialisation() {
 }
 
 #[test]
+fn run_lengths_that_wrap_back_to_n_are_refused() {
+    // Two runs whose lengths add up to `n` only modulo 2^64. Accepted, the second run would
+    // start near 2^32 in a three-value plane, and materialising it would fill up to there.
+    let mut rec = vec![4u8]; // `Rle` in both codecs
+    uvarint(&mut rec, 3); // n
+    uvarint(&mut rec, 2); // run_count
+    uvarint(&mut rec, 7); // value
+    uvarint(&mut rec, u64::MAX - 4); // length
+    uvarint(&mut rec, 7); // value
+    uvarint(&mut rec, 8); // length
+    err_of(plane::decode_plane(&rec), "wrapping rle plane");
+    err_of(degree_ef::decode_chunk(&rec), "wrapping rle degree chunk");
+}
+
+#[test]
 fn degree_chunk_counts_are_bounded() {
     // The same two defects in the degree column's own EF/RLE codecs, which the degree-sum
     // count fast path faults on every k-hop count.

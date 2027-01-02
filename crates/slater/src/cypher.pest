@@ -460,7 +460,8 @@ dash = _{
 }
 rel_detail = { "[" ~ var? ~ rel_types? ~ var_length? ~ properties? ~ "]" }
 var_length = { "*" ~ range_spec? }
-range_spec = { integer? ~ (".." ~ integer?)? }
+range_spec = { integer? ~ (range_dots ~ integer?)? }
+range_dots = { ".." }
 
 // GQL label/type boolean expressions (`!` > `&` > `|`, parens). Both a node's
 // `:label_expr` and a relationship's `:label_expr` share one grammar and one AST

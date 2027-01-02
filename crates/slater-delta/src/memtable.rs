@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use graph_format::ids::Value;
-use graph_format::wire::{read_uvarint, read_value, write_uvarint, write_value};
+use graph_format::wire::{capacity_for, read_uvarint, read_value, write_uvarint, write_value};
 
 use crate::identity::{EdgeIdentity, NodeIdentity, SymbolId};
 use crate::interner::Interner;
@@ -1977,7 +1977,7 @@ impl Memtable {
         }
 
         let n_names = read_uvarint(r)? as usize;
-        let mut names = Vec::with_capacity(n_names);
+        let mut names = Vec::with_capacity(capacity_for(n_names, r.len(), 1));
         for _ in 0..n_names {
             names.push(r_str(r)?);
         }
@@ -1988,7 +1988,7 @@ impl Memtable {
         let bytes_est = read_uvarint(r)? as usize;
 
         let n_nodes = read_uvarint(r)? as usize;
-        let mut nodes = HashMap::with_capacity(n_nodes);
+        let mut nodes = HashMap::with_capacity(capacity_for(n_nodes, r.len(), 8));
         for _ in 0..n_nodes {
             let ck = r_bytes(r)?;
             let identity = r_node_identity(r)?;
@@ -2005,7 +2005,7 @@ impl Memtable {
         }
 
         let n_edges = read_uvarint(r)? as usize;
-        let mut edges = HashMap::with_capacity(n_edges);
+        let mut edges = HashMap::with_capacity(capacity_for(n_edges, r.len(), 8));
         for _ in 0..n_edges {
             let ck = r_bytes(r)?;
             let src = r_node_identity(r)?;
@@ -2442,7 +2442,7 @@ fn w_dense_index(buf: &mut Vec<u8>, idx: &HashMap<u64, Vec<u8>>) {
 
 fn r_dense_index(r: &mut &[u8]) -> anyhow::Result<HashMap<u64, Vec<u8>>> {
     let n = read_uvarint(r)? as usize;
-    let mut idx = HashMap::with_capacity(n);
+    let mut idx = HashMap::with_capacity(capacity_for(n, r.len(), 2));
     for _ in 0..n {
         let id = read_uvarint(r)?;
         let ck = r_bytes(r)?;
@@ -2466,11 +2466,11 @@ fn w_adj(buf: &mut Vec<u8>, adj: &HashMap<u64, Vec<Vec<u8>>>) {
 
 fn r_adj(r: &mut &[u8]) -> anyhow::Result<HashMap<u64, Vec<Vec<u8>>>> {
     let n = read_uvarint(r)? as usize;
-    let mut adj = HashMap::with_capacity(n);
+    let mut adj = HashMap::with_capacity(capacity_for(n, r.len(), 2));
     for _ in 0..n {
         let id = read_uvarint(r)?;
         let m = read_uvarint(r)? as usize;
-        let mut cks = Vec::with_capacity(m);
+        let mut cks = Vec::with_capacity(capacity_for(m, r.len(), 1));
         for _ in 0..m {
             cks.push(r_bytes(r)?);
         }
@@ -2488,7 +2488,7 @@ fn w_key_vec(buf: &mut Vec<u8>, v: &[Vec<u8>]) {
 
 fn r_key_vec(r: &mut &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
     let n = read_uvarint(r)? as usize;
-    let mut v = Vec::with_capacity(n);
+    let mut v = Vec::with_capacity(capacity_for(n, r.len(), 1));
     for _ in 0..n {
         v.push(r_bytes(r)?);
     }
@@ -4804,6 +4804,26 @@ mod tests {
         assert_eq!(s.born_count_with_label("Person"), 2);
         assert_eq!(s.born_count_with_label("City"), 1);
         assert_eq!(s.born_count_with_label("Absent"), 0);
+    }
+
+    /// The image comes off disk: a forged count must fail on a short read, not in the allocator.
+    #[test]
+    fn a_forged_count_is_an_error_not_an_allocation() {
+        let image = |fields: &[u64]| {
+            let mut buf = Vec::new();
+            for f in std::iter::once(&L0_FORMAT_VERSION).chain(fields) {
+                write_uvarint(&mut buf, *f);
+            }
+            buf
+        };
+        // n_names, then (none) the two id bases, the size estimate, n_nodes, n_edges.
+        for fields in [
+            &[u64::MAX][..],
+            &[0, 0, 0, 0, u64::MAX],
+            &[0, 0, 0, 0, 0, u64::MAX],
+        ] {
+            assert!(Memtable::deserialise(&image(fields)).is_err(), "{fields:?}");
+        }
     }
 
     #[test]

@@ -1199,7 +1199,7 @@ fn lower_edge_write(pair: Pair<Rule>) -> Result<EdgeWriteStmt> {
                 if targets.len() != 1 {
                     bail!("a relationship DELETE removes exactly one edge: MATCH (a)-[r:R]->(b) DELETE r");
                 }
-                delete = Some((detach, targets.into_iter().next().unwrap()));
+                delete = Some((detach, next_of(&mut targets.into_iter())?));
             }
             other => bail!("internal: unexpected edge_write child {other:?}"),
         }
@@ -1437,7 +1437,7 @@ fn endpoint(node: NodePat, what: &str, is_unwind: bool) -> Result<EndpointPat> {
     if node.props.len() != 1 {
         bail!("{what} node of a write must carry exactly one inline business-key property, e.g. (a:Label {{key: value}})");
     }
-    let (key, key_value) = node.props.into_iter().next().unwrap();
+    let (key, key_value) = next_of(&mut node.props.into_iter())?;
     // A batched write's endpoint key is per-row (`{uuid: edge.source_node_uuid}`), so it
     // is checked when the row supplies a value rather than here.
     if !is_unwind {
@@ -1838,7 +1838,7 @@ fn lower_write_statement(pair: Pair<Rule>) -> Result<WriteStmt> {
     if node.props.len() != 1 {
         bail!("a write's anchor node must carry exactly one inline business-key property, e.g. (n:Label {{key: value}})");
     }
-    let (key, key_value) = node.props.into_iter().next().unwrap();
+    let (key, key_value) = next_of(&mut node.props.into_iter())?;
     // A plain write's values must be constants; a write-UNWIND's may reference the
     // alias's fields (validated per-row at execution).
     if unwind.is_none() {
@@ -2492,7 +2492,7 @@ fn lower_call_clause(pair: Pair<Rule>) -> Result<CallClause> {
                         continue;
                     }
                     let mut it = kids(item);
-                    let output = ident_text(it.next().unwrap())?;
+                    let output = ident_text(next_of(&mut it)?)?;
                     let bound = it
                         .next()
                         .map(ident_text)
@@ -2533,7 +2533,7 @@ fn lower_vector_call(pair: Pair<Rule>) -> Result<VectorCallClause> {
                         continue;
                     }
                     let mut it = kids(item);
-                    let output = ident_text(it.next().unwrap())?;
+                    let output = ident_text(next_of(&mut it)?)?;
                     let bound = it
                         .next()
                         .map(ident_text)
@@ -2552,10 +2552,10 @@ fn lower_vector_call(pair: Pair<Rule>) -> Result<VectorCallClause> {
         );
     }
     let mut args = args.into_iter();
-    let label = string_arg(args.next().unwrap(), "label")?;
-    let property = string_arg(args.next().unwrap(), "property")?;
-    let k = args.next().unwrap();
-    let query_vec = args.next().unwrap();
+    let label = string_arg(next_of(&mut args)?, "label")?;
+    let property = string_arg(next_of(&mut args)?, "property")?;
+    let k = next_of(&mut args)?;
+    let query_vec = next_of(&mut args)?;
     for (output, _) in &yields {
         if output != "node" && output != "score" {
             bail!("db.idx.vector.queryNodes only yields 'node' and 'score', not '{output}'");
@@ -2598,7 +2598,7 @@ fn lower_fulltext_call(pair: Pair<Rule>) -> Result<FulltextCallClause> {
                         continue;
                     }
                     let mut it = kids(item);
-                    let output = ident_text(it.next().unwrap())?;
+                    let output = ident_text(next_of(&mut it)?)?;
                     let bound = it
                         .next()
                         .map(ident_text)
@@ -2622,11 +2622,11 @@ fn lower_fulltext_call(pair: Pair<Rule>) -> Result<FulltextCallClause> {
         );
     }
     let mut args = args.into_iter();
-    let label = match args.next().unwrap() {
+    let label = match next_of(&mut args)? {
         Expr::Literal(Value::Str(s)) => s,
         other => bail!("{proc} label must be a string literal, got {other:?}"),
     };
-    let query = args.next().unwrap();
+    let query = next_of(&mut args)?;
     // The two procedures bind different things, and mixing them up is the mistake worth
     // naming: a relationship search that yielded `node` would leave the caller's follow-on
     // `MATCH (n)-[e {uuid: rel.uuid}]->(m)` unable to bind.
@@ -2796,7 +2796,7 @@ fn lower_projection_body(pair: Pair<Rule>) -> Result<ProjectionBody> {
 
 fn lower_proj_item(pair: Pair<Rule>) -> Result<ProjItem> {
     let mut inner = kids(pair);
-    let expr = lower_expr(inner.next().unwrap())?;
+    let expr = lower_expr(next_of(&mut inner)?)?;
     let alias = inner.next().map(ident_text);
     Ok(ProjItem {
         expr,
@@ -3255,41 +3255,35 @@ fn lower_rel_pattern(pair: Pair<Rule>) -> Result<RelPat> {
 }
 
 fn lower_var_length(pair: Pair<Rule>) -> Result<VarLength> {
-    // var_length = { "*" ~ range_spec? }; range_spec = { integer? ~ (".." ~ integer?)? }
+    // var_length = { "*" ~ range_spec? }; range_spec = { integer? ~ (range_dots ~ integer?)? }
     let Some(spec) = pair.into_inner().next() else {
         return Ok(VarLength {
             min: None,
             max: None,
         });
     };
-    let text = spec.as_str();
-    let ints: Vec<Pair<Rule>> = spec
-        .into_inner()
-        .filter(|p| p.as_rule() == Rule::integer)
-        .collect();
+    // Read from the children, never from `spec`'s text: that text runs on over a trailing
+    // comment, so `*3 /* a..b */` would look like a range.
     let parse_u32 = |p: &Pair<Rule>| -> Result<u32> {
         parse_int_literal(p.as_str())
             .ok()
             .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| anyhow::anyhow!("bad var-length bound {:?}", p.as_str()))
     };
-    if !text.contains("..") {
-        // `*3` — exact length.
-        let n = ints.first().map(parse_u32).transpose()?;
-        Ok(VarLength { min: n, max: n })
-    } else {
-        // `*min..max`, either side optional. The integers map left-to-right onto
-        // the present bounds depending on which side of `..` they sit.
-        let (before, _after) = text.split_once("..").unwrap();
-        let mut iter = ints.iter();
-        let min = if before.trim().is_empty() {
-            None
-        } else {
-            Some(parse_u32(iter.next().unwrap())?)
-        };
-        let max = iter.next().map(parse_u32).transpose()?;
-        Ok(VarLength { min, max })
+    let (mut min, mut max, mut is_range) = (None, None, false);
+    for p in spec.into_inner() {
+        match p.as_rule() {
+            Rule::range_dots => is_range = true,
+            Rule::integer if is_range => max = Some(parse_u32(&p)?),
+            Rule::integer => min = Some(parse_u32(&p)?),
+            other => bail!("internal: unexpected range_spec child {other:?}"),
+        }
     }
+    if !is_range {
+        // `*3` — exact length.
+        max = min;
+    }
+    Ok(VarLength { min, max })
 }
 
 /// Lower a `labels` / `rel_types` pair (`":" ~ label_expr`) into a [`LabelExpr`].
@@ -3383,8 +3377,8 @@ fn lower_prop_map(pair: Pair<Rule>) -> Result<Vec<(String, Expr)>> {
             continue;
         }
         let mut it = entry.into_inner();
-        let key = ident_text(it.next().unwrap())?;
-        let val = lower_expr(it.next().unwrap())?;
+        let key = ident_text(next_of(&mut it)?)?;
+        let val = lower_expr(next_of(&mut it)?)?;
         out.push((key, val));
     }
     Ok(out)
@@ -3414,7 +3408,7 @@ fn lower_expr(pair: Pair<Rule>) -> Result<Expr> {
 fn fold_logical(pair: Pair<Rule>, build: impl Fn(Vec<Expr>) -> Expr) -> Result<Expr> {
     let parts: Vec<Expr> = kids(pair).map(lower_expr).collect::<Result<_>>()?;
     Ok(if parts.len() == 1 {
-        parts.into_iter().next().unwrap()
+        next_of(&mut parts.into_iter())?
     } else {
         build(parts)
     })
@@ -3439,14 +3433,14 @@ fn lower_not(pair: Pair<Rule>) -> Result<Expr> {
 
 fn lower_comparison(pair: Pair<Rule>) -> Result<Expr> {
     let mut inner = pair.into_inner();
-    let mut left = lower_expr(inner.next().unwrap())?;
+    let mut left = lower_expr(next_of(&mut inner)?)?;
     for rhs in inner {
         // comp_rhs = { string_op add | in_op add | null_test | comp_op add }
         let mut parts = rhs.into_inner();
-        let op_pair = parts.next().unwrap();
+        let op_pair = next_of(&mut parts)?;
         match op_pair.as_rule() {
             Rule::comp_op => {
-                let right = lower_expr(parts.next().unwrap())?;
+                let right = lower_expr(next_of(&mut parts)?)?;
                 // `=~` is the regex full-match operator, not an equality comparison.
                 left = if op_pair.as_str() == "=~" {
                     Expr::StringOp(StrOp::Regex, Box::new(left), Box::new(right))
@@ -3455,11 +3449,11 @@ fn lower_comparison(pair: Pair<Rule>) -> Result<Expr> {
                 };
             }
             Rule::string_op => {
-                let right = lower_expr(parts.next().unwrap())?;
+                let right = lower_expr(next_of(&mut parts)?)?;
                 left = Expr::StringOp(str_op(op_pair.as_str()), Box::new(left), Box::new(right));
             }
             Rule::in_op => {
-                let right = lower_expr(parts.next().unwrap())?;
+                let right = lower_expr(next_of(&mut parts)?)?;
                 left = Expr::In(Box::new(left), Box::new(right));
             }
             Rule::null_test => {
@@ -3474,7 +3468,7 @@ fn lower_comparison(pair: Pair<Rule>) -> Result<Expr> {
 
 fn lower_arith(pair: Pair<Rule>) -> Result<Expr> {
     let mut inner = pair.into_inner();
-    let mut left = lower_expr(inner.next().unwrap())?;
+    let mut left = lower_expr(next_of(&mut inner)?)?;
     while let Some(op_pair) = inner.next() {
         let op = match op_pair.as_str() {
             "+" => BinOp::Add,
@@ -3485,7 +3479,7 @@ fn lower_arith(pair: Pair<Rule>) -> Result<Expr> {
             "^" => BinOp::Pow,
             other => bail!("internal: bad arith op {other:?}"),
         };
-        let right = lower_expr(inner.next().unwrap())?;
+        let right = lower_expr(next_of(&mut inner)?)?;
         left = Expr::Arith(op, Box::new(left), Box::new(right));
     }
     Ok(left)
@@ -3514,7 +3508,7 @@ fn lower_unary(pair: Pair<Rule>) -> Result<Expr> {
 
 fn lower_postfix(pair: Pair<Rule>) -> Result<Expr> {
     let mut inner = pair.into_inner();
-    let mut base = lower_primary(inner.next().unwrap())?;
+    let mut base = lower_primary(next_of(&mut inner)?)?;
     for op in inner {
         let inner_op = only_child(op)?;
         match inner_op.as_rule() {
@@ -3581,8 +3575,8 @@ fn lower_primary(pair: Pair<Rule>) -> Result<Expr> {
             let mut entries = Vec::new();
             for e in inner.into_inner() {
                 let mut it = e.into_inner();
-                let key = ident_text(it.next().unwrap())?;
-                let val = lower_expr(it.next().unwrap())?;
+                let key = ident_text(next_of(&mut it)?)?;
+                let val = lower_expr(next_of(&mut it)?)?;
                 entries.push((key, val));
             }
             Ok(Expr::Map(entries))
@@ -3677,8 +3671,8 @@ fn lower_case(pair: Pair<Rule>) -> Result<Expr> {
         match child.as_rule() {
             Rule::when_clause => {
                 let mut it = kids(child);
-                let cond = lower_expr(it.next().unwrap())?;
-                let then = lower_expr(it.next().unwrap())?;
+                let cond = lower_expr(next_of(&mut it)?)?;
+                let then = lower_expr(next_of(&mut it)?)?;
                 whens.push((cond, then));
             }
             Rule::else_clause => els = Some(Box::new(lower_expr(only_child(child)?)?)),
@@ -3695,7 +3689,7 @@ fn lower_case(pair: Pair<Rule>) -> Result<Expr> {
 
 fn lower_map_projection(pair: Pair<Rule>) -> Result<Expr> {
     let mut iter = pair.into_inner();
-    let var = ident_text(iter.next().unwrap())?;
+    let var = ident_text(next_of(&mut iter)?)?;
     let mut items = Vec::new();
     for item in iter {
         let inner = only_child(item)?;
@@ -3706,8 +3700,8 @@ fn lower_map_projection(pair: Pair<Rule>) -> Result<Expr> {
             }
             Rule::proj_literal => {
                 let mut it = inner.into_inner();
-                let key = ident_text(it.next().unwrap())?;
-                let val = lower_expr(it.next().unwrap())?;
+                let key = ident_text(next_of(&mut it)?)?;
+                let val = lower_expr(next_of(&mut it)?)?;
                 items.push(MapProjItem::Literal(key, val));
             }
             other => bail!("internal: unexpected map projection item {other:?}"),
@@ -3810,10 +3804,10 @@ fn lower_reduce(pair: Pair<Rule>) -> Result<Expr> {
     let mut it = exprs.into_iter();
     Ok(Expr::Reduce {
         acc_var: acc_var.ok_or_else(|| anyhow::anyhow!("missing reduce accumulator"))?,
-        acc_init: Box::new(it.next().unwrap()),
+        acc_init: Box::new(next_of(&mut it)?),
         var: var.ok_or_else(|| anyhow::anyhow!("missing reduce variable"))?,
-        list: Box::new(it.next().unwrap()),
-        body: Box::new(it.next().unwrap()),
+        list: Box::new(next_of(&mut it)?),
+        body: Box::new(next_of(&mut it)?),
     })
 }
 
@@ -3979,6 +3973,13 @@ fn only_child(pair: Pair<Rule>) -> Result<Pair<Rule>> {
     kids(pair)
         .next()
         .ok_or_else(|| anyhow::anyhow!("expected a child rule"))
+}
+
+/// The next of the children a rule must have. The grammar guarantees it, so an error here
+/// means the grammar and this lowering disagree: that fails one query, not its connection.
+fn next_of<T>(it: &mut impl Iterator<Item = T>) -> Result<T> {
+    it.next()
+        .ok_or_else(|| anyhow::anyhow!("internal: expected another child rule"))
 }
 
 /// Extract an identifier's text, unquoting a backtick-escaped name if present.
@@ -4782,6 +4783,23 @@ mod tests {
         assert!(write_err("INSERT (:Person {name: 'Zoe'})").contains("named"));
         assert!(write_err("INSERT (n {name: 'Zoe'})").contains("one label"));
         assert!(write_err("INSERT (n:Person)").contains("at least one inline property"));
+    }
+
+    /// Comments may sit anywhere in a var-length bound, `..` inside one included.
+    #[test]
+    fn a_comment_does_not_change_a_var_length_bound() {
+        for (bound, min, max) in [
+            ("*3 /* a..b */", Some(3), Some(3)),
+            ("* /* a..b */", None, None),
+            ("*1 /* x */ .. /* y */ 3", Some(1), Some(3)),
+            ("* /* x */ ..3 /* y */", None, Some(3)),
+            ("*2.. /* 9 */", Some(2), None),
+        ] {
+            let text = format!("MATCH (a)-[:R{bound}]->(b) RETURN b");
+            let q = parse(&text).unwrap();
+            let rel = &first_pattern(&q).rels[0].0;
+            assert_eq!(rel.var_length, Some(VarLength { min, max }), "{bound}");
+        }
     }
 
     #[test]

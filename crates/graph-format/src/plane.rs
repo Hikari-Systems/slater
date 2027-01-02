@@ -333,7 +333,7 @@ impl BitPacked {
         let mut r = body;
         let n = read_uvarint(&mut r)? as u32;
         let base = read_uvarint(&mut r)?;
-        let (&width, mut r) = r
+        let (&width, r) = r
             .split_first()
             .ok_or_else(|| anyhow::anyhow!("bitpacked plane body truncated at width"))?;
         if width == 0 || width > 64 {
@@ -348,10 +348,8 @@ impl BitPacked {
             );
         }
         let mut words = Vec::with_capacity(nwords);
-        while !r.is_empty() {
-            let (w, rest) = r.split_at(8);
-            words.push(u64::from_le_bytes(w.try_into().unwrap()));
-            r = rest;
+        for w in r.as_chunks::<8>().0 {
+            words.push(u64::from_le_bytes(*w));
         }
         Ok(Self {
             n,
@@ -521,12 +519,12 @@ impl EfMono {
         if body.len() < 9 {
             bail!("ef-mono body too short: {} bytes", body.len());
         }
-        let m = u32::from_le_bytes(body[0..4].try_into().unwrap());
+        let m = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
         let l = body[4];
         // `l` comes straight off disk and drives every subsequent shift, so bound it before the
         // length arithmetic that derives `low_bytes` from it.
         check_low_bits("ef-mono plane", l)?;
-        let nwords = u32::from_le_bytes(body[5..9].try_into().unwrap()) as usize;
+        let nwords = u32::from_le_bytes([body[5], body[6], body[7], body[8]]) as usize;
         let low_bytes = (m as usize * l as usize).div_ceil(8);
         let high_bytes = nwords * 8;
         let need = 9 + low_bytes + high_bytes;
@@ -684,7 +682,12 @@ impl RleU64 {
             }
             values.push(value);
             starts.push(acc as u32);
-            acc += len;
+            // Checked: lengths that wrap back to `n` would pass the sum below and leave a run
+            // start far past the end of the values.
+            acc = match acc.checked_add(len) {
+                Some(sum) if sum <= n as u64 => sum,
+                _ => bail!("rle plane run lengths exceed {n}"),
+            };
         }
         if acc != n as u64 {
             bail!("rle plane run lengths sum to {acc}, expected {n}");

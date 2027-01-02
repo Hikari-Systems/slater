@@ -19,6 +19,13 @@ pub const MAX_CHUNK: usize = u16::MAX as usize;
 /// denial-of-service, since this runs before `LOGON`.
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
+/// A message body outgrew the connection's cap. Typed, so the server can count it.
+#[derive(Debug, thiserror::Error)]
+#[error("Bolt message exceeds the {max_body}-byte limit; closing connection")]
+pub struct MessageTooLarge {
+    pub max_body: usize,
+}
+
 /// Frame a complete message body into chunks plus the terminating `00 00`.
 pub fn encode_message(body: &[u8], out: &mut Vec<u8>) {
     for piece in body.chunks(MAX_CHUNK.max(1)) {
@@ -65,7 +72,7 @@ pub fn decode_message_capped(buf: &[u8], max_body: usize) -> Result<Option<(Vec<
             return Ok(None); // chunk payload not fully arrived yet
         }
         if body.len() + len > max_body {
-            bail!("Bolt message exceeds the {max_body}-byte limit; closing connection");
+            return Err(MessageTooLarge { max_body }.into());
         }
         body.extend_from_slice(&buf[pos..pos + len]);
         pos += len;
@@ -132,7 +139,7 @@ impl ChunkReassembler {
                 return Ok(None); // payload not fully arrived; resume from this header
             }
             if self.body.len() + len > max_body {
-                bail!("Bolt message exceeds the {max_body}-byte limit; closing connection");
+                return Err(MessageTooLarge { max_body }.into());
             }
             self.body
                 .extend_from_slice(&buf[self.pos + 2..self.pos + 2 + len]);

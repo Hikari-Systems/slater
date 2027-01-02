@@ -184,7 +184,7 @@ fn decode(bytes: &[u8]) -> Result<Vec<VectorSpec>> {
         }
         bail!("segvectors: bad magic in vec.meta");
     }
-    let want = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let want = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
     let body = &bytes[12..];
     let got = crc32c::crc32c(body);
     if got != want {

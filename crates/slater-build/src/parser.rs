@@ -267,17 +267,16 @@ fn parse_edge_create(pair: Pair<Rule>, id_field: &str) -> Result<Statement> {
 /// written alongside it (`MERGE (n:Ident:Other {k:v})`).
 fn node_match_from_pattern(pair: Pair<Rule>) -> Result<NodeMatch> {
     let (_var, labels, props) = parse_node_pattern(pair)?;
-    if labels.is_empty() {
+    let mut labels = labels.into_iter();
+    let Some(label) = labels.next() else {
         bail!("overwrite match pattern must have at least one label");
-    }
+    };
     if props.len() != 1 {
         bail!(
             "overwrite match pattern must have exactly one {{key: value}} entry, got {}",
             props.len()
         );
     }
-    let mut labels = labels.into_iter();
-    let label = labels.next().unwrap();
     let extra_labels: Vec<String> = labels.collect();
     let (key, value) = props.into_iter().next().unwrap();
     Ok(NodeMatch {
@@ -1418,6 +1417,7 @@ mod tests {
         // Truncated relationship.
         assert!(parse_statement("MATCH (a:X {__dump_id__: 1}) CREATE (a)-[:R]->").is_err());
         // Not a dump statement at all.
+        // nosemgrep: sqlx-select-star -- a string the parser must refuse, never run
         assert!(parse_statement("SELECT * FROM whatever").is_err());
         // A bare MATCH with no SET / CREATE / REMOVE is still not a statement.
         assert!(parse_statement("MATCH (n:L {id: 1})").is_err());
