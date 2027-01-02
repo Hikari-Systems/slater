@@ -1,0 +1,31 @@
+# Receives OTLP from slater and slater-build (compose profile `traces`). Spans go to Jaeger, and everything goes to
+# dev/out/otel-{traces,metrics,logs}.jsonl (Jaeger stores only spans).
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  debug:
+    verbosity: basic
+  file/traces:
+    path: /out/otel-traces.jsonl
+  file/metrics:
+    path: /out/otel-metrics.jsonl
+  file/logs:
+    path: /out/otel-logs.jsonl
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug, file/traces, otlp/jaeger]
+    metrics:
+      receivers: [otlp]
+      exporters: [file/metrics]
+    logs:
+      receivers: [otlp]
+      exporters: [file/logs]

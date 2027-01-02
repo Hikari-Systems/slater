@@ -44,6 +44,12 @@ services:
       generationPollMs: '5000'
       reloadStrategy: 'exit'
       log__level: 'info'
+      # Traces and metrics, for the `traces` profile at the end of this file:
+      #   SLATER_OTEL=true docker compose --profile traces up -d --build
+      otel__enabled: '${SLATER_OTEL:-false}'
+      otel__endpoint: 'http://otel-collector:4318'
+      otel__apiKeyRequired: 'false'
+      otel__metricsIntervalSecs: '5'
       # At-rest encryption (optional). Point keyFile at a mounted secret, or set
       # keyEnv to the name of an env var holding the hex master key.
       # encryption__keyFile: '/run/secrets/slater-at-rest-key'
@@ -298,6 +304,28 @@ services:
     volumes:
       - 'slater-data:/data'
       - './dumps:/dumps:ro'
+
+  # ── Local traces (profile `traces`) ────────────────────────────────────────
+  # A collector that passes spans on to Jaeger and writes all it receives to
+  # dev/out/otel-{traces,metrics,logs}.jsonl.
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.165.0
+    profiles: ['traces']
+    command: ['--config=/etc/otelcol/config.yaml']
+    # Root only to write dev/out on the bind mount.
+    user: '0:0'
+    volumes:
+      - './dev/local/otel-collector.yaml:/etc/otelcol/config.yaml:ro'
+      - './dev/out:/out'
+    depends_on:
+      - jaeger
+
+  # Spans, with the UI and its HTTP query API. In memory.
+  jaeger:
+    image: jaegertracing/jaeger:2.12.0
+    profiles: ['traces']
+    ports:
+      - '127.0.0.1:${JAEGER_PORT:-16686}:16686'
 
 volumes:
   slater-data:

@@ -1,0 +1,47 @@
+# Bytes from a file or a client. In a plaintext generation whoever can write the data directory writes these.
+rules:
+  - id: reservation-from-a-claimed-count
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      This count was read from the input, so a few forged bytes can claim billions of elements, and reserving for them
+      aborts the process. Reserve capacity_for(count, bytes_left, min_element_bytes): the loop then fails on its first
+      short read.
+    mode: taint
+    pattern-sources:
+      - pattern: read_uvarint(...)
+      - pattern: $R.read_u32::<$E>(...)
+      - pattern: $R.read_u64::<$E>(...)
+      - pattern: u32::from_le_bytes(...)
+      - pattern: u64::from_le_bytes(...)
+    pattern-sanitizers:
+      - pattern: capacity_for(...)
+      - pattern: capacity_hint(...)
+      - pattern: $X.min(...)
+      - pattern: $X.len()
+      - pattern: $X.count_ones()
+    pattern-sinks:
+      - patterns:
+          - pattern: $T::with_capacity($N)
+          - focus-metavariable: $N
+    paths:
+      include: ["decoding.rs", "/crates/graph-format/src/fulltext/", "/crates/graph-format/src/segpostings.rs",
+                "/crates/graph-format/src/segindex.rs", "/crates/graph-format/src/segvectors.rs",
+                "/crates/graph-format/src/topology.rs", "/crates/graph-format/src/columns.rs",
+                "/crates/graph-format/src/hubdegree.rs", "/crates/graph-format/src/histogram.rs",
+                "/crates/graph-format/src/nodelabels.rs", "/crates/slater-delta/src/"]
+
+  - id: run-length-sum-can-wrap
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Lengths from the input can add up to the expected total modulo 2^64, pass the check on the sum, and leave offsets
+      far past the end. Use checked_add and stop above the expected total.
+    patterns:
+      - pattern-inside: |
+          let $LEN = read_uvarint(...)?;
+          ...
+      - pattern: $SUM += $LEN
+    paths:
+      include: ["*.rs"]
+      exclude: ["/crates/*/tests/"]

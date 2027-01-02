@@ -42,6 +42,13 @@ permissions:
 #     runner only runs the Docker build, and the Dockerfiles install their own.
 
 jobs:
+  # ── Known mistakes, and the crates in Cargo.lock against known malware ──────
+  opengrep:
+    uses: ./.github/workflows/opengrep.yml
+
+  guardrails:
+    uses: ./.github/workflows/guardrails.yml
+
   # ── Formatting: mirror the local pre-commit hook (.githooks/pre-commit) ─────
   fmt:
     runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')['linux-any-light'] || 'ubuntu-latest' }}
@@ -170,9 +177,12 @@ jobs:
       - name: Build the workspace
         run: cargo build --workspace --locked
 
-  # ── Test: the fast suite, per-commit ───────────────────────────────────────
-  # `cargo test --workspace` — the exact command `release.yml` runs as its publish
-  # gate. The heavy tests (large-graph builds, live S3/GCS, the real slater-build
+  # ── Test: the fast suite, per-commit, with a coverage floor ────────────────
+  # The tests `release.yml` runs as its publish gate with `cargo test --workspace`,
+  # here under cargo-llvm-cov so that one run also gives the line coverage. Below the
+  # whole number in `.coverage-floor` the job fails. The floor only goes up. Coverage
+  # leaves doctests out, so they have a step of their own.
+  # The heavy tests (large-graph builds, live S3/GCS, the real slater-build
   # binary) are `#[ignore]`d or env-gated, so only the ~1450 fast unit/integration
   # tests run here. This suite used to run *only* on a tag, so a change that
   # compiled and linted clean but broke a unit test could merge green and surface
@@ -192,12 +202,22 @@ jobs:
 
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
 
       - name: Cache cargo registry and build
         uses: Swatinem/rust-cache@v2
 
-      - name: Test suite
-        run: cargo test --workspace --locked
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Test suite, with coverage
+        run: cargo llvm-cov --workspace --locked --summary-only --fail-under-lines "$(cat .coverage-floor)"
+
+      - name: Doctests
+        run: cargo test --workspace --locked --doc
 
   # ── Consolidation end-to-end: the `#[ignore]`d tests that spawn the real
   #    `slater-build` binary. They are ignored because `cargo test -p slater` does

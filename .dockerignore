@@ -7,3 +7,5 @@ target/
 perf/
 docs/
 *.md
+# The local trace stack.
+dev/

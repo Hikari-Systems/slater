@@ -1,0 +1,89 @@
+# The server: what one client may cost the others, and what leaves the process.
+rules:
+  - id: parse-on-the-reactor
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Parsing takes as long as the query text makes it, and here it runs on the thread that serves other connections.
+      Pass the parser to parse_off_reactor, which also caps how many run at once.
+    pattern-either:
+      - pattern: parser::parse(...)
+      - pattern: parser::parse_statement(...)
+      - pattern: parse_statement(...)
+    paths:
+      include: ["server.rs", "/crates/slater/src/server/"]
+      exclude: ["*tests.rs", "/crates/slater/src/server/tests/"]
+
+  - id: poisoned-lock-stops-serving
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      After one panic under this lock, unwrap fails for every later query or login until a restart. Take it through the
+      helpers (read_pool and write_pool, read_state and write_state) that recover from the poison flag.
+    patterns:
+      - pattern-either:
+          - pattern: $L.read().unwrap()
+          - pattern: $L.write().unwrap()
+          - pattern: $L.lock().unwrap()
+          - pattern: $L.read().expect(...)
+          - pattern: $L.write().expect(...)
+          - pattern: $L.lock().expect(...)
+      - pattern-not-inside:
+          pattern-regex: '(?ms)^#\[cfg\((?:all\(|any\()?test\b[^\n]*\]\s*(?:#\[[^\n]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{.*?^\}'
+    paths:
+      include: ["server.rs", "/crates/slater/src/cache.rs", "/crates/slater/src/acl.rs", "/crates/slater/src/rwindex.rs"]
+
+  - id: cache-size-can-wrap
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      If this ever subtracts too much, the counter wraps to about 2^64 in release and the cache evicts everything from
+      then on. Use sub_bytes, which stops at zero.
+    pattern-either:
+      - pattern: $X.bytes -= $N
+      - pattern: $X.total_bytes -= $N
+    paths:
+      include: ["server.rs", "/crates/slater/src/cache.rs"]
+
+  - id: query-parameters-recorded
+    languages: [regex]
+    severity: ERROR
+    message: >-
+      Parameters hold the client's data, and logs and spans are exported. The manual promises they are never recorded.
+      Log the query text in its truncated one-line form, or a count.
+    pattern-regex: '\b(?:trace|debug|info|warn|error)(?:_span)?!\((?:(?!\);)[\s\S])*?[=(,]\s*[%?](?:\w+\.)*params\b|\.record\(\s*"[^"]*",\s*[^;]*\bparams\b(?!\.len\()'
+    paths:
+      include: ["*.rs"]
+
+  - id: error-told-apart-by-its-text
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Rewording the message would silently change what this code does, and another error can contain the same words.
+      Define a typed error and downcast to it (CONTRIBUTING.md, "Error handling").
+    patterns:
+      - pattern-either:
+          - pattern: $E.to_string().contains(...)
+          - pattern: $E.to_string().starts_with(...)
+          - pattern: format!("{$E}").contains(...)
+      - metavariable-regex:
+          metavariable: $E
+          regex: '^(e|err|error|cause)$'
+      - pattern-not-inside: assert!(...)
+      - pattern-not-inside:
+          pattern-regex: '(?ms)^#\[cfg\((?:all\(|any\()?test\b[^\n]*\]\s*(?:#\[[^\n]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{.*?^\}'
+    paths:
+      include: ["*.rs"]
+      exclude: ["*tests.rs", "**/tests/**"]
+
+  - id: message-lost-its-continuation
+    languages: [regex]
+    severity: ERROR
+    message: >-
+      A wrapped string lost the backslash at the end of its line, so the indentation became part of the message. End
+      the line with a backslash.
+    # Either the line break is still there, or joining the lines left the run of spaces behind.
+    pattern-regex: '(?m)^[ ]*(?:[\w.]+!?\()?"(?:[^"\\\n]|\\.)*(?:[a-z,;:)}—] {6,}[a-z]|[a-z,;:)}—] ?\n {8,}[a-z(])'
+    paths:
+      include: ["*.rs"]
+      exclude: ["*tests.rs", "**/tests/**", "testgen.rs", "**/src/bin/**"]

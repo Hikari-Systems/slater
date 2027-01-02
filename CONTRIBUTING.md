@@ -84,3 +84,51 @@ CI checks licences, bans and sources on every push. Advisories run daily
 (`.github/workflows/advisories.yml`) and gate releases, but do not run on pushes: a
 newly published advisory should block a release, not an unrelated commit. If one cannot
 be fixed yet, add it to `ignore` in `deny.toml` with the reason.
+
+## Architecture tests
+
+Each crate with layers has a `tests/architecture.rs` (archunit), part of
+`cargo test --workspace`. They hold down who may import whom, which module may use
+which crate, and where the process may listen, print, exit or read its environment:
+
+- `graph-format`: encodings at the bottom; a store moves bytes and knows nothing of the
+  format; encryption only in `crypto.rs`, decompression only in `codec.rs`.
+- `slater-delta`: the log doesn't know the memtable; no async runtime.
+- `slater-build`: the parser only builds the model; stages don't call their driver.
+- `slater`: the parser and the Bolt codec import no other module; the engine knows neither
+  the server nor the ACL; tokio and TLS stay in the server.
+
+If a change trips one, fix the design, not the test. Loosening a rule is a deliberate,
+reviewed decision.
+
+## Opengrep rules
+
+`.github/workflows/opengrep.yml` scans every push and pull request, and gates releases. It
+covers what the architecture tests can't see: the shape of an expression and where a value
+flows.
+
+- The shared rules come from hs-utils' `opengrep/`, at the tag of the version in
+  `Cargo.lock`, so bumping hs-utils can bring new ones.
+- `.opengrep/rules/decoding.yml`: counts and lengths read from a file or a client are not
+  believed before the bytes behind them are there.
+- `.opengrep/rules/server.yml`: what one client may cost the others (parsing on the reactor,
+  poisoned locks, cache counters that wrap), query parameters kept out of logs and spans,
+  errors told apart by type, wrapped messages that lost their backslash. The rules match
+  names (`capacity_for`, `parse_off_reactor`, `sub_bytes`), so rename them there too.
+
+With a clone of hs-utils-rs at that tag: `<hs-utils-rs>/opengrep/run.sh test`, then `scan`
+(it scans files git knows, so `git add` new ones). For a false positive, put
+`// nosemgrep: <rule-id>` on the line or the line above, with the reason.
+
+## Supply chain and coverage
+
+`.github/workflows/guardrails.yml` fetches every crate in `Cargo.lock` through Socket
+Firewall, which refuses known malware. The `test` job in `ci.yml` fails when line coverage
+drops below `.coverage-floor`. Raise the floor when coverage rises; never lower it to pass.
+
+## Local traces
+
+`SLATER_OTEL=true docker compose --profile traces up -d --build` runs the server with a
+collector and Jaeger (<http://127.0.0.1:16686>, query API `/api/traces?service=slater`;
+`JAEGER_PORT` changes the port). Spans, metrics and logs also go to `dev/out/*.jsonl`. What a
+trace should look like is in `docs/manual/13-deployment.md`.

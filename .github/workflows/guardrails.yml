@@ -1,0 +1,41 @@
+name: Guardrails
+
+on:
+  workflow_call: # from ci.yml, and from release.yml, where a failure stops the release
+    inputs:
+      ref:
+        description: What to check out; empty for the commit that started the run.
+        type: string
+        default: ''
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The coverage floor is in ci.yml's `test` job.
+jobs:
+  # Every crate in Cargo.lock is fetched through Socket Firewall, which refuses known malware.
+  supply-chain:
+    runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')['linux-any-light'] || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      # One Rust home per runner; see the runner note in ci.yml.
+      - name: Per-runner Rust home
+        run: |
+          echo "RUSTUP_HOME=$HOME/.rustup-$RUNNER_NAME" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=$HOME/.cargo-$RUNNER_NAME" >> "$GITHUB_ENV"
+      - name: Toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Socket Firewall
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
+        with:
+          mode: firewall-free
+      # An empty CARGO_HOME: the firewall only sees what is downloaded, so a crate already in
+      # the runner's cache would not be checked.
+      - name: Fetch the locked crates through it
+        run: CARGO_HOME="$(mktemp -d "$RUNNER_TEMP/cargo.XXXXXX")" sfw cargo fetch --locked

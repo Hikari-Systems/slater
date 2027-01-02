@@ -38,9 +38,26 @@ permissions:
   contents: write
 
 jobs:
+  # ── Gate: the same scans ci.yml runs, on what is about to ship ──────────────
+  opengrep:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/opengrep.yml
+    with:
+      ref: ${{ github.event.inputs.tag || github.ref }}
+
+  guardrails:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/guardrails.yml
+    with:
+      ref: ${{ github.event.inputs.tag || github.ref }}
+
   # ── Gate: the whole workspace test suite must pass before anything ships ───
-  # Every publishing job below `needs: [test, fuzz, advisories]`, so a red test run,
-  # a fuzz crash or a known advisory blocks the Docker push and the binary release
+  # Every publishing job below `needs: [test, fuzz, advisories, opengrep, guardrails]`, so a red test run,
+  # a fuzz crash, a known advisory, an Opengrep finding or a malicious crate blocks the Docker push and the binary release
   # for this tag.
   #
   # Tag-push / manual-dispatch only: on a `writeable` branch push this job (and so,
@@ -264,7 +281,7 @@ jobs:
   # turn the per-platform tag into an index, which `docker manifest create`
   # refuses.
   docker-build:
-    needs: [test, fuzz, advisories]
+    needs: [test, fuzz, advisories, opengrep, guardrails]
     runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')[matrix.runner] || (contains(matrix.runner, 'arm64') && 'ubuntu-24.04-arm' || 'ubuntu-latest') }}
     # Slater is a heavy Rust build (rustls/aws-lc-rs, tokio, zstd, argon2); give
     # each native arch plenty of wall-clock.
@@ -420,7 +437,7 @@ jobs:
 
   # ── GitHub release: compiled binaries + checksums attached to the tag ──────
   release-binaries:
-    needs: [test, fuzz, advisories]
+    needs: [test, fuzz, advisories, opengrep, guardrails]
     runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')['linux-x64-build'] || 'ubuntu-latest' }}
     env:
       # The tag this run targets: the pushed ref, or the manual dispatch input.

@@ -43,3 +43,6 @@ target-merge
 *.html:Zone.Identifier
 /*- Claude.html
 /*- Claude_files/
+
+# What the local trace collector writes.
+/dev/out/

@@ -1,0 +1,49 @@
+name: Opengrep
+
+on:
+  workflow_call: # from ci.yml, and from release.yml, where a failure stops the release
+    inputs:
+      ref:
+        description: What to check out; empty for the commit that started the run.
+        type: string
+        default: ''
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')['linux-any-light'] || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      # The shared rules and the script that runs them, which pins and checks Opengrep
+      # itself. The tag is that of the hs-utils-rs version in Cargo.lock.
+      - name: Fetch the hs-utils rules
+        run: |
+          set -euo pipefail
+          version=$(awk '/^name = "hs-utils"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
+          rm -rf "$RUNNER_TEMP/hs-utils"
+          git clone -q --depth 1 --branch "v$version" \
+            https://github.com/Hikari-Systems/hs-utils-rs "$RUNNER_TEMP/hs-utils"
+
+      - name: Test our own rules
+        run: '"$RUNNER_TEMP/hs-utils/opengrep/run.sh" test'
+
+      - name: Scan
+        run: '"$RUNNER_TEMP/hs-utils/opengrep/run.sh" scan --sarif-output opengrep.sarif'
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opengrep-sarif
+          path: opengrep.sarif
+          if-no-files-found: ignore
+          retention-days: 14
