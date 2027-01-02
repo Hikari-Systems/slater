@@ -28,3 +28,6 @@ tracing.workspace = true
 # behind the writer's `RwLock<DeltaSnapshot>` and the segment writers delegate to
 # `graph-format`'s (already-unsafe-free) block/ISAM writers. Forbid keeps it that way.
 unsafe_code = "forbid"
+
+[dev-dependencies]
+archunit.workspace = true

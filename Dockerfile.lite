@@ -34,8 +34,7 @@ ENV RUSTFLAGS=$RUSTFLAGS
 # Cargo.toml), and this image builds no `--features`, so aws-lc-sys — the only
 # crate that wanted cmake/clang/libclang — is not in its dependency graph at all
 # (`.github/scripts/check_single_tls_provider.sh` enforces that). ring and
-# zstd-sys build with the gcc already in rust:1-bookworm, as does `git`, which
-# `.cargo/config.toml` needs for the `hs-utils` git+tag fetch.
+# zstd-sys build with the gcc already in rust:1-bookworm.
 
 # ── Dependency cache layer ────────────────────────────────────────────────────
 # Copy only the manifests (+ lockfile + the cargo config that forces the git CLI),

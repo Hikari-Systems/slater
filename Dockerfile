@@ -36,9 +36,7 @@ ARG CARGO_FEATURES="slater/s3,slater-build/s3,slater/gcs,slater-build/gcs"
 # Build deps for aws-lc-rs: cmake + a C/C++ toolchain (clang), and libclang for
 # its bindgen step. TLS no longer uses it (rustls runs on ring alone — see the
 # workspace Cargo.toml); it remains only as the `gcs` backend's JWT-signing
-# library (jsonwebtoken), so a `CARGO_FEATURES` without `gcs` needs none of this. `git` is already present in rust:1-bookworm and is
-# required because `.cargo/config.toml` forces the git CLI for the `hs-utils`
-# git+tag fetch (libgit2's transport is unreliable in this environment).
+# library (jsonwebtoken), so a `CARGO_FEATURES` without `gcs` needs none of this.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         cmake clang libclang-dev \
     && rm -rf /var/lib/apt/lists/*

@@ -171,8 +171,7 @@ docker compose run --rm builder \
 ```
 
 The builder stage installs `cmake`, `clang` and `libclang-dev` for the rustls
-`aws-lc-rs` backend; `git` (already in the base image) is required for the
-`hs-utils` git+tag dependency, which `.cargo/config.toml` fetches via the git CLI.
+`aws-lc-rs` backend.
 
 The sections below cover the on-disk format, configuration, ACLs, and a
 local (non-Docker) worked example.

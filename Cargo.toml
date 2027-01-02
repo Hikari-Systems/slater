@@ -1,9 +1,8 @@
 # Slater — a low-memory, Bolt-speaking graph engine over an immutable core with
 # an opt-in single-writer delta.
 #
-# Internal cargo workspace of five crates. `hs-utils` is pulled in by the
-# member crates via git+tag (house convention — never a path dependency), even
-# though Slater is itself a workspace.
+# Internal cargo workspace of five crates. `hs-utils` comes from crates.io, never
+# as a path dependency.
 [workspace]
 resolver = "2"
 members = ["crates/graph-format", "crates/slater-scalar", "crates/slater-delta", "crates/slater-build", "crates/slater"]
@@ -21,7 +20,7 @@ license = "Apache-2.0"
 # Shared house utilities: config layering, logging init, deserialisers.
 # config/logging/healthcheck are NOT feature-gated, so default-features = false
 # pulls none of the actix/sqlx stack — exactly what a Bolt server wants.
-hs-utils = { git = "https://github.com/Hikari-Systems/hs-utils-rs", tag = "v0.42.0", default-features = false, features = ["otel"] }
+hs-utils = { version = "0.56.0", default-features = false, features = ["otel"] }
 
 # Workspace-internal.
 graph-format = { path = "crates/graph-format" }
@@ -148,6 +147,10 @@ rand = "0.9"
 # bakes `background_thread:true` into the build, so no runtime config or exported
 # symbol is needed. Linux-only (glibc + musl); other targets keep the system malloc.
 tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
+
+# Architecture tests (`tests/architecture.rs` in each crate with layers). Pre-1.0, so
+# pinned exactly.
+archunit = "=0.0.4"
 
 # Microbenchmark harness (slater dev-only): the vector-kNN kernel bench. Lean
 # build — no plotters/gnuplot HTML reports, just the `cargo bench` harness.

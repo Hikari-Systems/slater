@@ -64,6 +64,7 @@ dhat = { version = "0.3", optional = true }
 # `malloc_trim` — this crate forbids `unsafe`, so the libc FFI is unavailable to it
 # (the same reason `slater` moved off it). Linux-only; other targets keep system malloc.
 [dev-dependencies]
+archunit.workspace = true
 opentelemetry_sdk.workspace = true
 tracing-subscriber.workspace = true
 

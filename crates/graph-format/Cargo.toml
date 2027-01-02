@@ -99,6 +99,7 @@ s3 = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-http-client", "dep:tok
 gcs = ["dep:gcloud-storage", "dep:rustls", "dep:tokio", "dep:crc32fast"]
 
 [dev-dependencies]
+archunit.workspace = true
 criterion.workspace = true
 # LZ4 is benched only as a comparison point against zstd (the "is a faster-decode,
 # lower-ratio codec ever a win?" question). It is NOT a runtime dependency — the

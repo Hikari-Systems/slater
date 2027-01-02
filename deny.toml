@@ -55,6 +55,6 @@ ignore = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# hs-utils is the one git dependency (house convention: git + tag).
-allow-git = ["https://github.com/Hikari-Systems/hs-utils-rs"]
+# None: every dependency comes from crates.io.
+allow-git = []
 required-git-spec = "tag"
